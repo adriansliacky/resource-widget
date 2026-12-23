@@ -1,25 +1,22 @@
-"""Tests of the native widget (resource-widget.c) through the DLL that build.ps1 makes first.
-The drawing is compared pixel for pixel with the Python version it replaced, python_version.py."""
+"""Tests of resource-widget.c through the DLL that build.ps1 makes first. Standard library only. They read this
+computer's hardware; the ones for NVIDIA cards are skipped without one."""
 import ctypes as C
-import importlib.util
 import os
 import random
-import re
 import shutil
 import struct
 import tempfile
 import time
 import unittest
+from ctypes import wintypes as W
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 DLL = os.path.join(tempfile.gettempdir(), "resource-widget-build", "resource-widget-test.dll")
-spec = importlib.util.spec_from_file_location(
-    "old", os.path.join(HERE, "python_version.py"))
-old = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(old)
 native = C.WinDLL(DLL)
 user32 = C.WinDLL("user32", use_last_error=True)
 U64, GIB = C.c_ulonglong, 1024 ** 3
+SCALES = (100, 125, 150, 175, 200, 300)
+ALL_ROWS = "gpu vram cpu ram apps disk network"
+HAS_NVIDIA = os.path.exists(os.path.join(os.environ["WINDIR"], "System32", "nvml.dll"))
 
 
 class Readings(C.Structure):
@@ -46,77 +43,125 @@ class Adapter(C.Structure):
     _fields_ = [("luid", U64), ("rx", U64), ("tx", U64), ("up", C.c_int), ("known", C.c_int)]
 
 
-def to_native(gpu, cpu, ram, net):
-    r = Readings()
-    if gpu:
-        r.gpu_ok, r.util, r.temp, r.mw, r.vused, r.vtotal = 1, gpu[0], gpu[1], round(gpu[2] * 1000), gpu[3], gpu[4]
-    if cpu:
-        r.cpu_ok, r.load, r.ghz = 1, *cpu
-    if ram:
-        r.ram_ok, r.rused, r.rtotal = 1, *ram
-    if net:
-        r.net_ok, r.down, r.up = 1, *net
-    return r
+class Settings(C.Structure):
+    _fields_ = [(n, C.c_int) for n in ("panel", "strip", "monitor", "at_left", "at_bottom", "margin_x", "margin_y", "scale")]
 
 
-def premultiplied(image):
-    return image.convert("RGBa").tobytes("raw", "BGRa")
+class WNDCLASSW(C.Structure):
+    _fields_ = [("style", C.c_uint), ("lpfnWndProc", C.WINFUNCTYPE(C.c_ssize_t, C.c_void_p, C.c_uint, C.c_size_t, C.c_ssize_t)),
+                ("cbClsExtra", C.c_int), ("cbWndExtra", C.c_int), ("hInstance", C.c_void_p), ("hIcon", C.c_void_p),
+                ("hCursor", C.c_void_p), ("hbrBackground", C.c_void_p), ("lpszMenuName", C.c_wchar_p), ("lpszClassName", C.c_wchar_p)]
+
+
+class Monitor(C.Structure):
+    _fields_ = [("handle", C.c_void_p), ("r", W.RECT), ("main", C.c_int)]
+
+
+class Monitors(C.Structure):
+    _fields_ = [("list", Monitor * 16), ("count", C.c_int)]
 
 
 def random_readings(rng):
     """Mostly plausible values with the extremes and missing sources mixed in."""
-    gpu = (rng.choice((0, 1, 100, rng.randint(0, 100))), rng.randint(5, 105), rng.randint(0, 450_000) / 1000,
-           rng.randint(0, 16 * GIB), 16 * GIB)
-    cpu = (rng.choice((0.0, 100.0, 0.5, 2.5, rng.uniform(0, 100))), rng.uniform(0.4, 5.8))
-    ram = (rng.randint(1, 64 * GIB), 64 * GIB + 12345)
-    net = tuple(rng.choice((0.0, 512.0, 1048575.0, 1048576.0, 10 ** rng.uniform(0, 8.4))) for _ in range(2))
-    return tuple(None if rng.random() < 0.03 else x for x in (gpu, cpu, ram, net))
+    def there():
+        return rng.random() > 0.03
+    speed = [rng.choice((0.0, 512.0, 1048575.0, 1048576.0, 10 ** rng.uniform(0, 9.4))) for _ in range(4)]
+    return Readings(there(), rng.choice((0, 1, 100, rng.randint(0, 100))), rng.choice((-1, rng.randint(5, 105))),
+                    rng.choice((-1, rng.randint(0, 600_000))), rng.randint(0, 16 * GIB), 16 * GIB, there(), there(), there(),
+                    rng.choice((0.0, 100.0, 0.5, 2.5, rng.uniform(0, 100))), rng.uniform(0.4, 5.8),
+                    rng.randint(1, 64 * GIB), 64 * GIB + 12345, speed[0], speed[1],
+                    there(), rng.randint(0, 2000 * GIB), 2000 * GIB, speed[2], speed[3])
+
+
+def px_at(length, scale):
+    return (length * scale + 50) // 100
+
+
+class Panel:
+    """One picture, drawn by its own copy of the DLL if asked, so it has its own history."""
+    def __init__(self, scale=100, rows=ALL_ROWS, dll=native):
+        self.dll, self.apps, self.first, self.last = dll, AppList(), C.c_int(), C.c_int()
+        dll.test_scale(scale)
+        dll.plan_rows(rows)
+        self.width, self.height = px_at(480, scale), dll.test_height()
+        self.px = (C.c_uint32 * (self.width * self.height))()
+
+    def draw(self, readings, everything=0):
+        self.dll.draw_panel(C.byref(readings), C.byref(self.apps), self.px, everything, C.byref(self.first), C.byref(self.last))
+        return bytes(self.px)
+
+
+def text_width(font, text):
+    native.text_width.argtypes = [C.c_void_p, C.c_wchar_p]
+    return native.text_width(C.addressof(C.c_char.in_dll(native, font)), text)
 
 
 class Drawing(unittest.TestCase):
-    def test_panel_is_the_same_picture_as_before(self):
-        rng = random.Random(1)
-        reference, px, apps = old.Panel(), (C.c_uint32 * (480 * 776))(), AppList()
-        first, last = C.c_int(), C.c_int()
-        for i in range(400):
-            if i % 50 > 5 or not i:  # some frames repeat, so rows are left alone
-                readings = random_readings(rng)
-            before = bytes(px)
-            native.draw_panel(C.byref(to_native(*readings)), C.byref(apps), px, i % 97 == 0, C.byref(first), C.byref(last))
-            now = bytes(px)
-            stride = 480 * 4
-            card = premultiplied(reference.render(readings))
-            gap, disk = 454 * stride, slice(538 * stride, 650 * stride)
-            # New since then, between RAM and Network: the (here empty) list of apps and the disk row.
-            card = card[:gap] + card[gap:gap + stride] * 84 + now[disk] + card[gap:]
-            self.assertEqual(now, card, f"frame {i} {readings}")
-            # Only the reported rows are sent to the screen.
-            self.assertEqual(before[:first.value * stride], now[:first.value * stride])
-            if last.value:
-                self.assertEqual(before[last.value * stride:], now[last.value * stride:])
+    def setUp(self):
+        native.test_scale(100)
+        native.plan_rows(ALL_ROWS)
+
+    def assert_valid(self, px):
+        """In premultiplied colour no channel is above alpha."""
+        for word in set(px):
+            alpha = word >> 24
+            self.assertTrue(all((word >> s & 255) <= alpha for s in (0, 8, 16)), hex(word))
+
+    def test_redrawing_changed_rows_gives_the_whole_picture(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            one, twin = (C.WinDLL(shutil.copy(DLL, os.path.join(folder, name))) for name in ("one.dll", "twin.dll"))
+            for scale in SCALES:
+                rng = random.Random(scale)
+                partly, whole = Panel(scale, dll=one), Panel(scale, dll=twin)
+                for i in range(90):
+                    if i % 20 > 3 or not i:  # some frames repeat, so rows are left alone
+                        readings = random_readings(rng)
+                    if i % 7 == 0:
+                        for panel in (partly, whole):
+                            panel.apps.count = 1
+                            panel.apps.name[0].value, panel.apps.bytes[0] = f"App {i}", i * GIB
+                    before = bytes(partly.px)
+                    now = partly.draw(readings, i == 0)
+                    self.assertTrue(now == whole.draw(readings, 1), f"scale {scale}, frame {i}")
+                    stride = partly.width * 4  # only the reported rows are sent to the screen
+                    self.assertTrue(before[:partly.first.value * stride] == now[:partly.first.value * stride])
+                    if partly.last.value:
+                        self.assertTrue(before[partly.last.value * stride:] == now[partly.last.value * stride:])
+                self.assert_valid(partly.px)
+            for dll in (one, twin):
+                C.WinDLL("kernel32").FreeLibrary(C.c_void_p(dll._handle))
+
+    def test_rows_can_be_chosen(self):
+        for rows, ok, height in ((ALL_ROWS, 1, 776), ("cpu", 1, 132), ("CPU, ram", 1, 244), ("ram apps", 1, 216),
+                                 ("cpu apps", 1, 132), ("cpu cpu", 1, 132), ("cpu fan", 0, 132), ("", 0, 20), ("apps", 0, 20)):
+            self.assertEqual((bool(native.plan_rows(rows)), native.test_height()), (bool(ok), height), rows)
+        one = Panel(rows="disk")
+        one.draw(random_readings(random.Random(1)), 1)
+        self.assertEqual((one.first.value, one.last.value), (0, 132))
 
     def test_disk_row(self):
         """The bar shows how full the drive is; only the disk row changes."""
-        first, last, apps, px = C.c_int(), C.c_int(), AppList(), (C.c_uint32 * (480 * 776))()
-        native.draw_panel(C.byref(Readings()), C.byref(apps), px, 1, C.byref(first), C.byref(last))
-        before = bytes(px)
-        r = Readings(disk_ok=1, dfree=500 * GIB, dtotal=2000 * GIB, read=5e6, write=1.5e9)
-        native.draw_panel(C.byref(r), C.byref(apps), px, 0, C.byref(first), C.byref(last))
-        self.assertEqual((first.value, last.value), (550, 646))
-        after = bytes(px)
+        panel = Panel()
+        before = panel.draw(Readings(), 1)
+        after = panel.draw(Readings(disk_ok=1, dfree=500 * GIB, dtotal=2000 * GIB, read=5e6, write=1.5e9))
+        self.assertEqual((panel.first.value, panel.last.value), (550, 646))
         self.assertEqual(after[:550 * 1920] + after[646 * 1920:], before[:550 * 1920] + before[646 * 1920:])
-        bar = [px[(550 + 93) * 480 + x] for x in range(24, 456)]
+        bar = [panel.px[(550 + 93) * 480 + x] for x in range(24, 456)]
         self.assertAlmostEqual(bar.count(bar[10]) / len(bar), 0.75, delta=0.01)
 
-    def test_strip_is_the_same_picture_as_before(self):
+    def test_strip_draws_inside_its_picture_at_any_width(self):
         rng = random.Random(2)
-        reference, view = old.Panel(), StripView()
         for i in range(600):
-            readings, width = random_readings(rng), rng.randint(112, 1000)
-            native.strip_view(C.byref(view), C.byref(to_native(*readings)), width)
-            px = (C.c_uint32 * (width * 34))()
+            scale, view = rng.choice(SCALES), StripView()
+            native.test_scale(scale)
+            width, height = px_at(rng.randint(112, 1000), scale) + 1, px_at(34, scale)
+            native.strip_view(C.byref(view), C.byref(random_readings(rng)), width)
+            px = (C.c_uint32 * (width * height + 64))()
+            px[width * height:] = [0xDEADBEEF] * 64
             native.draw_strip(C.byref(view), px)
-            self.assertEqual(bytes(px), premultiplied(reference.strip(readings, width)), f"{width} {readings}")
+            self.assertEqual(set(px[width * height:]), {0xDEADBEEF})
+            self.assert_valid(px[:width * height])
+            self.assertGreater(len(set(px[:width * height])), 10)
 
     def test_strip_says_unavailable_instead_of_zero(self):
         view = StripView()
@@ -124,13 +169,38 @@ class Drawing(unittest.TestCase):
         self.assertEqual([v.value for v in view.value] + [view.up], ["–"] * 6)
         self.assertEqual(list(view.meter), [-1] * 5)
 
+    def test_a_card_without_a_thermometer_shows_only_its_load(self):
+        view = StripView()
+        native.strip_view(C.byref(view), C.byref(Readings(gpu_ok=1, util=7, temp=-1, mw=-1, vused=GIB, vtotal=2 * GIB)), 500)
+        self.assertEqual(view.value[0].value, "7%")
+
+    def test_a_lot_of_memory_loses_its_decimal(self):
+        for used, text in ((99.94, "99.9 G"), (99.96, "100 G"), (512, "512 G")):
+            view = StripView()
+            native.strip_view(C.byref(view), C.byref(Readings(ram_ok=1, rused=int(used * GIB), rtotal=1024 * GIB)), 500)
+            self.assertEqual(view.value[3].value, text)
+
+    def test_the_longest_values_fit_their_cells(self):
+        cells = ((112, "GPU", "100%  99°"), (92, "VRAM", "99.9 G"), (80, "CPU", "100%"), (92, "RAM", "99.9 G"))
+        for scale in SCALES:
+            native.test_scale(scale)
+            for width, name, value in cells:
+                self.assertLess(text_width("key_font", name) + text_width("figure_font", value), px_at(width, scale), (scale, name))
+            self.assertLess(text_width("net_font", "↓999.9 MB/s") + px_at(5, scale), px_at(88, scale))
+
     def test_strip_drops_least_important_readings_first(self):
-        names = ("GPU", "VRAM", "CPU", "RAM", "NET")
-        items = [(n, "", None) for n in names]
-        for room in range(-50, 700):
-            kept = native.fit(room)
-            self.assertEqual([n for i, n in enumerate(names) if kept >> i & 1],
-                             [i[0] for i in old.fit(items, old.CELLS, room)], room)
+        names, order = ("GPU", "VRAM", "CPU", "RAM", "NET"), ("NET", "VRAM", "RAM", "CPU", "GPU")
+        widths = dict(zip(names, (112, 92, 80, 92, 88)))
+        for scale in (100, 200):
+            native.test_scale(scale)
+            for room in range(-50, 700):
+                keep = list(names)
+                for name in order:
+                    if sum(widths[n] + 16 for n in keep) - 16 <= room:
+                        break
+                    keep.remove(name)
+                kept = native.fit(room * scale // 100)
+                self.assertEqual([n for i, n in enumerate(names) if kept >> i & 1], keep, room)
 
     def test_strip_starts_after_icons_that_wrapped_to_the_lower_row(self):
         px = (C.c_uint32 * (776 * 81))()
@@ -140,6 +210,66 @@ class Drawing(unittest.TestCase):
         self.assertEqual(native.used_width(px, 776, 81), 200)
         px[45 * 776 + 775] = 1
         self.assertEqual(native.used_width(px, 776, 81), 776)
+
+
+class Placing(unittest.TestCase):
+    def setUp(self):
+        native.plan_rows(ALL_ROWS)
+
+    def read(self, text):
+        s = Settings()
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "resource-widget.ini")
+            if text is not None:
+                with open(path, "w", encoding="ascii") as f:
+                    f.write(text)
+            native.read_settings.argtypes = [C.c_void_p, C.c_wchar_p]
+            native.read_settings(C.byref(s), path)
+        native.test_scale(100)
+        return tuple(getattr(s, n) for n, _ in s._fields_) + (native.test_height(),)
+
+    def test_settings(self):
+        default = (1, 1, 0, 0, 0, 50, 60, 0, 776)
+        self.assertEqual(self.read(None), default)
+        self.assertEqual(self.read("[widget]\nmonitor=2\ncorner=Bottom-Left\nmargin_x=0\nmargin_y=5\nscale=150\nstrip=0\n"
+                                   "rows=cpu ram\n"), (1, 0, 2, 1, 1, 0, 5, 150, 244))
+        self.assertEqual(self.read("[widget]\nmonitor=main\npanel=0\ncorner=bottom-right"), (0, 1, -1, 0, 1, 50, 60, 0, 776))
+        self.assertEqual(self.read("[widget]\nmonitor=-3\ncorner=middle\nmargin_x=-5\nmargin_y=99999\nscale=9\nrows=fan"), default)
+
+    def test_the_example_file_holds_the_defaults(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "resource-widget.example.ini")) as f:
+            self.assertEqual(self.read(f.read()), self.read(None))
+
+    def place(self, size, dpi, **settings):
+        s, at = Settings(panel=1, strip=1, margin_x=50, margin_y=60), W.POINT()
+        for name, value in settings.items():
+            setattr(s, name, value)
+        work = W.RECT(1000, -200, 1000 + size[0], -200 + size[1])
+        percent = native.place_panel(C.byref(s), C.byref(work), dpi, C.byref(at))
+        width, height = px_at(480, percent), px_at(776, percent)
+        return percent, at.x - 1000, at.y + 200, size[0] - (at.x - 1000) - width, size[1] - (at.y + 200) - height
+
+    def test_corners_and_scaling(self):
+        self.assertEqual(self.place((1920, 1040), 96), (100, 1390, 60, 50, 204))
+        self.assertEqual(self.place((3840, 2100), 192)[0:3:2], (200, 120))
+        self.assertEqual(self.place((1920, 1040), 96, at_left=1, at_bottom=1)[1::3], (50, 60))
+        self.assertEqual(self.place((3840, 2100), 192, scale=125)[0], 125)
+
+    def test_it_always_fits_the_screen(self):
+        for size in ((1366, 728), (1920, 1032), (1280, 680), (1080, 1880), (2560, 1400), (800, 560)):
+            for dpi in (96, 120, 144, 192, 288):
+                for corner in range(4):
+                    placed = self.place(size, dpi, at_left=corner & 1, at_bottom=corner >> 1)
+                    self.assertGreaterEqual(min(placed[1:]), 0, (size, dpi, placed))
+
+    def test_which_monitor(self):
+        wide, tall = W.RECT(0, 0, 1920, 1080), W.RECT(1920, 0, 3000, 1920)
+        left = W.RECT(-1920, 0, 0, 1080)
+        both = Monitors((Monitor * 16)(Monitor(1, left, 0), Monitor(2, wide, 1), Monitor(3, tall, 0)), 3)
+        for wanted, found in ((0, 2), (-1, 1), (1, 0), (2, 1), (3, 2), (4, 1)):
+            self.assertEqual(native.choose_monitor(C.byref(both), wanted), found, wanted)
+        both.count = 2
+        self.assertEqual(native.choose_monitor(C.byref(both), 0), 1)  # no portrait one: the main one
 
 
 class Apps(unittest.TestCase):
@@ -188,30 +318,24 @@ class Apps(unittest.TestCase):
         self.assertEqual(list(apps.bytes), sorted(apps.bytes, reverse=True))
         self.assertGreater(apps.bytes[3], 10 * 1024 ** 2)
 
-    def test_list_is_drawn_between_ram_and_network_only(self):
+    def test_list_is_drawn_between_ram_and_disk_only(self):
         """Long names stop short of the number; a list that failed leaves plain card."""
-        first, last, readings = C.c_int(), C.c_int(), Readings()  # no readings: the graphs keep their history
-        apps, px = AppList(), (C.c_uint32 * (480 * 776))()
-        native.draw_panel(C.byref(readings), C.byref(apps), px, 1, C.byref(first), C.byref(last))
-        empty = bytes(px)
-        apps.count = 4
-        for i in range(4):
-            apps.name[i].value, apps.bytes[i] = "W" * 47, (100 + i) * GIB
-        native.draw_panel(C.byref(readings), C.byref(apps), px, 0, C.byref(first), C.byref(last))
-        drawn = bytes(px)
-        self.assertEqual(drawn[:454 * 1920] + drawn[538 * 1920:], empty[:454 * 1920] + empty[538 * 1920:])
-        value_left = 456 - native_width("103.0 GB")
-        blank = empty[455 * 1920:455 * 1920 + 4 * 480][4 * 200:4 * 201]
-        for y in range(454, 538):
-            for x in list(range(13, 24)) + list(range(value_left - 14, value_left)) + list(range(457, 467)):
-                self.assertEqual(drawn[(y * 480 + x) * 4:(y * 480 + x) * 4 + 4], blank, (x, y))
-        apps.count = 0
-        native.draw_panel(C.byref(readings), C.byref(apps), px, 0, C.byref(first), C.byref(last))
-        self.assertEqual(bytes(px)[454 * 1920:538 * 1920], empty[454 * 1920:538 * 1920])
-
-
-def native_width(text):
-    return int(old.ui_font(14, "Regular Small").getlength(text))
+        for scale in (100, 150):
+            panel, readings = Panel(scale), Readings()
+            empty, stride = panel.draw(readings, 1), panel.width * 4
+            top, bottom = px_at(18 + 3 * 112 + 100, scale), px_at(18 + 3 * 112 + 100, scale) + px_at(84, scale)
+            panel.apps.count = 4
+            for i in range(4):
+                panel.apps.name[i].value, panel.apps.bytes[i] = "W" * 47, (100 + i) * GIB
+            drawn = panel.draw(readings)
+            self.assertEqual(drawn[:top * stride] + drawn[bottom * stride:], empty[:top * stride] + empty[bottom * stride:])
+            value_left = px_at(456, scale) - text_width("detail_font", "103.0 GB")
+            blank = panel.px[(top + 1) * panel.width + px_at(18, scale)]
+            for y in range(top, bottom):
+                for x in list(range(px_at(13, scale), px_at(24, scale))) + list(range(value_left - 12, value_left)):
+                    self.assertEqual(panel.px[y * panel.width + x], blank, (x, y))
+            panel.apps.count = 0
+            self.assertEqual(panel.draw(readings), empty)
 
 
 class Readers(unittest.TestCase):
@@ -259,44 +383,51 @@ class Readers(unittest.TestCase):
         self.assertAlmostEqual(r.dfree / GIB, usage.free / GIB, delta=2)
         self.assertGreater(r.write, 1024 ** 2)
 
-    def test_live_readings_match_the_old_ones(self):
-        gpu, cpu, net = old.Gpu(), old.Cpu(), old.Net()
-        r = Readings()
-        native.test_read(C.byref(r))
+    def read_twice(self, read):
+        read(C.byref(Readings()))
         time.sleep(1)
         r = Readings()
-        g = gpu.read()
-        native.test_read(C.byref(r))
-        load, ghz = cpu.read()
-        used, total = old.read_ram()
-        net.read()
-        self.assertEqual((r.gpu_ok, r.cpu_ok, r.ram_ok, r.net_ok), (1, 1, 1, 1))
-        self.assertEqual((r.vtotal, r.rtotal), (g[4], total))
-        self.assertAlmostEqual(r.vused / GIB, g[3] / GIB, delta=0.5)
-        self.assertAlmostEqual(r.rused / GIB, used / GIB, delta=1)
-        self.assertAlmostEqual(r.temp, g[1], delta=3)
-        self.assertAlmostEqual(r.load, load, delta=15)
-        self.assertAlmostEqual(r.ghz, ghz, delta=0.4)
+        read(C.byref(r))
+        return r
 
-    def test_gpu_reader_starts_again_after_the_driver_dropped_it(self):
+    def test_live_readings_are_plausible(self):
+        r = self.read_twice(native.test_read)
+        self.assertEqual((r.cpu_ok, r.ram_ok, r.net_ok), (1, 1, 1))
+        self.assertTrue(0 <= r.load <= 100 and 0.1 < r.ghz < 8, (r.load, r.ghz))
+        self.assertTrue(0 < r.rused < r.rtotal)
+        self.assertTrue(r.down >= 0 and r.up >= 0)
+
+    @unittest.skipUnless(HAS_NVIDIA, "needs an NVIDIA card")
+    def test_both_gpu_sources_agree(self):
+        """What other brands get is checked against NVIDIA's own numbers."""
+        nvidia, windows = self.read_twice(native.read_nvidia), self.read_twice(native.read_any_gpu)
+        self.assertEqual((nvidia.gpu_ok, windows.gpu_ok, windows.mw), (1, 1, -1))
+        self.assertAlmostEqual(nvidia.vtotal / GIB, windows.vtotal / GIB, delta=0.5)
+        self.assertAlmostEqual(nvidia.vused / GIB, windows.vused / GIB, delta=1.5)
+        self.assertAlmostEqual(nvidia.temp, windows.temp, delta=5)
+        self.assertTrue(0 <= windows.util <= 100)
+
+    @unittest.skipUnless(HAS_NVIDIA, "needs an NVIDIA card")
+    def test_nvidia_reader_starts_again_after_the_driver_dropped_it(self):
         """A failed read must end the NVML session: init is counted, so a second init alone changes nothing."""
-        r = Readings()
-        native.test_read(C.byref(r))
+        self.read_twice(native.read_nvidia)
         nvml = C.WinDLL("nvml.dll")
         handle = C.c_void_p()
         while nvml.nvmlDeviceGetHandleByIndex_v2(0, C.byref(handle)) == 0:  # as after a driver reset: every call now fails
             nvml.nvmlShutdown()
         r = Readings()
         native.test_read(C.byref(r))
-        self.assertEqual(r.gpu_ok, 0)
+        self.assertEqual((r.gpu_ok, r.mw), (1, -1))  # Windows' own numbers step in
         for _ in range(16):  # it waits a little before trying again
             r = Readings()
             native.test_read(C.byref(r))
         self.assertEqual(r.gpu_ok, 1)
+        self.assertGreater(r.mw, 0)
 
 
 class Windows(unittest.TestCase):
     """Real windows, none of them visible or active for more than a moment."""
+    made = []  # keeps window classes and their callbacks alive until the windows are gone
 
     def window(self, ex=0, owner=None):
         user32.CreateWindowExW.restype = C.c_void_p
@@ -343,6 +474,25 @@ class Windows(unittest.TestCase):
         native.test_strip_on.argtypes = [C.c_void_p]
         self.assertEqual(native.test_strip_on(dead), 0)  # refused, returned, still here
 
+    def test_icon_window_on_both_kinds_of_taskbar(self):
+        user32.CreateWindowExW.restype = C.c_void_p
+        user32.CreateWindowExW.argtypes = [C.c_ulong, C.c_wchar_p, C.c_wchar_p, C.c_ulong] + [C.c_int] * 4 + [C.c_void_p] * 4
+        native.icon_window.argtypes, native.icon_window.restype = [C.c_void_p], C.c_void_p
+        proc_type = C.WINFUNCTYPE(C.c_ssize_t, C.c_void_p, C.c_uint, C.c_size_t, C.c_ssize_t)
+        user32.DefWindowProcW.argtypes, user32.DefWindowProcW.restype = [C.c_void_p, C.c_uint, C.c_size_t, C.c_ssize_t], C.c_ssize_t
+        for path in (("WorkerW",), ("ReBarWindow32", "MSTaskSwWClass")):
+            taskbar = parent = self.window()
+            self.assertIsNone(native.icon_window(taskbar))
+            for name in path + ("MSTaskListWClass",):
+                wc = WNDCLASSW()
+                proc = proc_type(user32.DefWindowProcW)
+                wc.lpfnWndProc, wc.lpszClassName = proc, name
+                self.made.append((wc, proc))
+                user32.RegisterClassW(C.byref(wc))
+                parent = user32.CreateWindowExW(0, name, "", 0x40000000, 0, 0, 10, 10, parent, None, None, None)
+                self.assertTrue(parent, name)
+            self.assertEqual(native.icon_window(taskbar), parent)
+
     def test_failing_paint_leaks_nothing(self):
         native.test_surface_cycle.argtypes = [C.c_int]
         user32.GetGuiResources.argtypes = [C.c_void_p, C.c_ulong]
@@ -351,15 +501,6 @@ class Windows(unittest.TestCase):
         before = user32.GetGuiResources(me, 0)
         native.test_surface_cycle(200)
         self.assertEqual(user32.GetGuiResources(me, 0), before)
-
-
-class Source(unittest.TestCase):
-    def test_generated_data_is_up_to_date(self):
-        gen_spec = importlib.util.spec_from_file_location("gen", os.path.join(HERE, "..", "src", "gen.py"))
-        gen = importlib.util.module_from_spec(gen_spec)
-        gen_spec.loader.exec_module(gen)
-        with open(os.path.join(HERE, "..", "src", "resource-widget-data.h"), encoding="ascii") as f:
-            self.assertIn(gen.card(), re.sub(r"\r", "", f.read()))
 
 
 if __name__ == "__main__":

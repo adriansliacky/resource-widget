@@ -1,6 +1,6 @@
-/* Resource readout on the portrait monitor, click-through: a panel on the wallpaper behind all
-   windows, and one line in the empty lower half of that monitor's taskbar. One thread, a refresh
-   every 2 seconds, no C runtime. Build and test: build.ps1. */
+/* Resource readout, click-through: a panel on the wallpaper behind all windows, and one line in the empty lower half
+   of a two-row taskbar. One thread, a refresh every 2 seconds, no C runtime. Settings: resource-widget.ini beside the
+   exe (see resource-widget.example.ini). Build and test: build.ps1. */
 #include <winsock2.h>
 #include <windows.h>
 #include <ws2ipdef.h>
@@ -11,22 +11,34 @@
 #include <emmintrin.h>
 #include <winternl.h>
 #include <winioctl.h>
+#include <shellscalingapi.h>
+#include <d3dkmthk.h>
 
-typedef struct { WCHAR c; UINT16 bits; signed char advance, x, y; BYTE w, h; } Glyph;
-#include "resource-widget-data.h"
-
-enum { INTERVAL_MS = 2000, WIDTH = 480, HEIGHT = 776, ROW = 112, ROWS = 5, PANEL_ROWS = 6, LEFT = 24, RIGHT = WIDTH - 24,
-       APPS = 4, APP_LINE = 20, APPS_TOP = 18 + 3 * 112 + 100, APPS_HEIGHT = APPS * APP_LINE + 4,  /* the list under RAM */
-       MARGIN_RIGHT = 50, MARGIN_TOP = 60, HISTORY = 70,  /* samples per graph, a bit over two minutes */
-       /* Taskbar strip: STRIP_LEFT clears Start; the tray edge and icons wrapped to the lower row are read live. */
-       STRIP_LEFT = 56, STRIP_HEIGHT = 34, TWO_ROW_TASKBAR = 70, STRIP_PAD = 8, MIN_GAP = 16, MAX_GAP = 30,
+/* Lengths are for 100% display scaling; S() turns them into pixels of the picture being drawn. */
+enum { INTERVAL_MS = 2000, WIDTH = 480, ROW = 112, ROW_DRAWN = 96, STRIP_ROWS = 5, PANEL_ROWS = 6, TOP = 18, BOTTOM = 2,
+       LEFT = 24, RIGHT = WIDTH - 24, CORNER = 13, APPS = 4, APP_LINE = 20, APPS_HEIGHT = APPS * APP_LINE + 4,
+       HISTORY = 70,  /* samples per graph, a bit over two minutes */
+       STRIP_HEIGHT = 34, TWO_ROW_TASKBAR = 70, STRIP_PAD = 8, MIN_GAP = 16, MAX_GAP = 30,
        RECHECK_TICKS = 5, REPAINT_TICKS = 32, GPU_RETRY_TICKS = 15, TRIM_TICK = 3, MAX_ADAPTERS = 32,
        SETTLE_MS = 1000, SETTLE_STEP_MS = 50 };  /* the taskbar moves 50 to 200 ms after the shell says so */
-enum { GPU, VRAM, CPU, RAM, NET_ROW, DISK_ROW };  /* the strip has the first ROWS, the panel all */
+enum { GPU, VRAM, CPU, RAM, NET_ROW, DISK_ROW };  /* the strip has the first STRIP_ROWS, the panel all */
 #define GB_SHIFT 30
 
+/* Colours are premultiplied 0xAARRGGBB, what UpdateLayeredWindow takes. */
+#define CARD 0xcd181818
+#define CARD_EDGE 0x1c1c1c1c
+#define CARD_FILL 0xd3272c2e   /* under the line of a graph */
+#define CARD_TRACK 0xd3333333  /* the empty part of a bar */
+#define STRIP_BASE 0x01000000
+#define STRIP_TRACK 0x1e1e1e1e
+#define ACCENT 0xff96bed7
+#define GREY(v) (0xff000000 | (v) * 0x010101)
+
+static int scale = 100;
+static int S(int length) { return (length * scale + 50) / 100; }
+
 typedef struct {
-    int gpu_ok, util, temp, milliwatts;
+    int gpu_ok, util, temp, milliwatts;  /* temp and milliwatts are -1 when the card does not tell */
     UINT64 vram_used, vram_total;
     int cpu_ok, ram_ok, net_ok;
     double load, ghz;
@@ -98,6 +110,12 @@ static double seconds(void) {
     return (double)now.QuadPart / (double)frequency.QuadPart;
 }
 
+/* Growth per second between two samples of a counter; 0 at first and when it went back. */
+API double rate(UINT64 before, UINT64 now, double passed) {
+    return passed > 0 && now > before ? (double)(now - before) / passed : 0;
+}
+
+/* NVIDIA's own library: the only source of the power draw in watts. */
 static struct {
     HMODULE dll;
     int retry;
@@ -105,7 +123,7 @@ static struct {
         (*temp)(void *, int, unsigned *), (*power)(void *, unsigned *), (*memory)(void *, UINT64 *);
 } nv;
 
-static int gpu_open(void) {
+static int nvidia_open(void) {
     if (!(nv.dll = LoadLibraryExW(L"nvml.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32))) return -(int)GetLastError();
     *(FARPROC *)&nv.init = GetProcAddress(nv.dll, "nvmlInit_v2");
     *(FARPROC *)&nv.shutdown = GetProcAddress(nv.dll, "nvmlShutdown");
@@ -120,21 +138,114 @@ static int gpu_open(void) {
     return rc;
 }
 
-static void read_gpu(Readings *r) {
-    if (nv.retry > 0) { nv.retry--; return; }
+API int read_nvidia(Readings *r) {
+    if (nv.retry > 0) { nv.retry--; return 0; }
     void *h;
     unsigned util[2], temp, power;
     UINT64 mem[3];  /* total, free, used */
-    int rc = nv.dll ? 0 : gpu_open();
+    int rc = nv.dll ? 0 : nvidia_open();
     if (!rc) {
         /* Fetch the handle each time: it goes stale after a driver reset or update. */
-        (rc = nv.handle(0, &h)) || (rc = nv.util(h, util)) || (rc = nv.temp(h, 0, &temp))
-            || (rc = nv.power(h, &power)) || (rc = nv.memory(h, mem));
+        (rc = nv.handle(0, &h)) || (rc = nv.util(h, util)) || (rc = nv.memory(h, mem));
         /* Init is counted: without the shutdown, a new init does nothing and a reset driver never comes back. */
         if (rc) { nv.shutdown(); FreeLibrary(nv.dll); nv.dll = NULL; }
     }
-    if (!check(F_GPU, !rc, "Reading gpu failed", rc)) { nv.retry = GPU_RETRY_TICKS; return; }
-    r->gpu_ok = 1; r->util = util[0]; r->temp = temp; r->milliwatts = power; r->vram_used = mem[2]; r->vram_total = mem[0];
+    if (rc) { nv.retry = GPU_RETRY_TICKS; return 0; }
+    r->temp = nv.temp(h, 0, &temp) ? -1 : (int)temp;  /* some laptop cards refuse these two */
+    r->milliwatts = nv.power(h, &power) ? -1 : (int)power;
+    r->gpu_ok = 1; r->util = util[0]; r->vram_used = mem[2]; r->vram_total = mem[0];
+    return 1;
+}
+
+/* Any card, from the Windows graphics kernel, where Task Manager gets its numbers too. */
+enum { MAX_CARDS = 32, MAX_ENGINES = 64 };
+static struct { D3DKMT_HANDLE handle; LUID luid; int shares_ram; UINT64 memory, busy[MAX_ENGINES]; double at; } card;
+
+static void card_close(void) {
+    D3DKMT_CLOSEADAPTER c = {card.handle};
+    if (card.handle) D3DKMTCloseAdapter(&c);
+    memset(&card, 0, sizeof card);
+}
+
+static long card_ask(D3DKMT_HANDLE handle, KMTQUERYADAPTERINFOTYPE what, void *answer, UINT size) {
+    D3DKMT_QUERYADAPTERINFO q = {handle, what, answer, size};
+    return D3DKMTQueryAdapterInfo(&q);
+}
+
+/* Picks the real card with the most memory of its own: the fast one in a laptop with two. */
+static long card_open(void) {
+    static D3DKMT_ADAPTERINFO list[MAX_CARDS];
+    D3DKMT_ENUMADAPTERS2 all = {MAX_CARDS, list};
+    UINT64 best = 0;
+    long rc = D3DKMTEnumAdapters2(&all);
+    if (rc) return rc;
+    for (ULONG i = 0; i < all.NumAdapters; i++) {
+        D3DKMT_ADAPTERTYPE type = {0};
+        D3DKMT_SEGMENTSIZEINFO size = {0};
+        D3DKMT_CLOSEADAPTER unused = {list[i].hAdapter};
+        if (!card_ask(list[i].hAdapter, KMTQAITYPE_ADAPTERTYPE, &type, sizeof type) && type.RenderSupported
+            && !type.SoftwareDevice && !card_ask(list[i].hAdapter, KMTQAITYPE_GETSEGMENTSIZE, &size, sizeof size)
+            && size.DedicatedVideoMemorySize + 1 > best) {
+            best = size.DedicatedVideoMemorySize + 1;
+            unused.hAdapter = card.handle;
+            card.handle = list[i].hAdapter;
+            card.luid = list[i].AdapterLuid;
+            /* Built-in graphics have little or no memory of their own and work in RAM. */
+            card.shares_ram = size.DedicatedVideoMemorySize < 1ull << GB_SHIFT;
+            card.memory = size.DedicatedVideoMemorySize + (card.shares_ram ? size.SharedSystemMemorySize : 0);
+        }
+        if (unused.hAdapter) D3DKMTCloseAdapter(&unused);
+    }
+    return card.handle ? 0 : ERROR_NOT_FOUND;
+}
+
+API long read_any_gpu(Readings *r) {
+    static D3DKMT_QUERYSTATISTICS q;
+    D3DKMT_ADAPTER_PERFDATA perf = {0};
+    long rc = card.handle ? 0 : card_open();
+    if (rc) return rc;
+    memset(&q, 0, sizeof q);
+    q.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
+    q.AdapterLuid = card.luid;
+    if ((rc = D3DKMTQueryStatistics(&q))) { card_close(); return rc; }
+    ULONG segments = q.QueryResult.AdapterInformation.NbSegments;
+    ULONG engines = min(q.QueryResult.AdapterInformation.NodeCount, MAX_ENGINES);
+    UINT64 used = 0;
+    for (ULONG i = 0; i < segments; i++) {
+        memset(&q, 0, sizeof q);
+        q.Type = D3DKMT_QUERYSTATISTICS_SEGMENT;
+        q.AdapterLuid = card.luid;
+        q.QuerySegment.SegmentId = i;
+        if (!D3DKMTQueryStatistics(&q) && (card.shares_ram || !q.QueryResult.SegmentInformation.Aperture))
+            used += q.QueryResult.SegmentInformation.BytesResident;
+    }
+    double now = seconds(), passed = card.at ? now - card.at : 0, busiest = 0;
+    for (ULONG i = 0; i < engines; i++) {  /* 3D, copy, video and so on: like Task Manager, show the busiest */
+        memset(&q, 0, sizeof q);
+        q.Type = D3DKMT_QUERYSTATISTICS_NODE;
+        q.AdapterLuid = card.luid;
+        q.QueryNode.NodeId = i;
+        if (D3DKMTQueryStatistics(&q)) continue;
+        UINT64 busy = q.QueryResult.NodeInformation.GlobalInformation.RunningTime.QuadPart;  /* in 100 ns */
+        busiest = max(busiest, rate(card.busy[i], busy, passed) / 1e7);
+        card.busy[i] = busy;
+    }
+    card.at = now;
+    r->temp = !card_ask(card.handle, KMTQAITYPE_ADAPTERPERFDATA, &perf, sizeof perf) && perf.Temperature
+              ? (int)(perf.Temperature + 5) / 10 : -1;
+    r->milliwatts = -1;
+    r->util = round_even(min(busiest, 1) * 100);
+    r->vram_used = used; r->vram_total = card.memory;
+    r->gpu_ok = card.memory > 0;
+    return r->gpu_ok ? 0 : ERROR_INVALID_DATA;
+}
+
+static void read_gpu(Readings *r) {
+    static int retry;
+    if (read_nvidia(r)) { check(F_GPU, 1, "", 0); card_close(); return; }
+    if (retry > 0) { retry--; return; }
+    long rc = read_any_gpu(r);
+    if (!check(F_GPU, !rc, "Reading gpu failed", rc)) retry = GPU_RETRY_TICKS;
 }
 
 /* "Processor Information", _Total: the counters Task Manager uses, asked for directly instead of
@@ -275,11 +386,6 @@ static void read_net(Readings *r) {
 /* The drive Windows is on. The counters come from the volume itself (0.03 ms, no admin rights: the handle asks for no access). */
 static struct { HANDLE volume; WCHAR root[4]; UINT64 in, out, free, total; double at; int age; } disk;
 
-/* Bytes per second between two samples of a counter; 0 at first and when it went back. */
-API double rate(UINT64 before, UINT64 now, double passed) {
-    return passed > 0 && now > before ? (double)(now - before) / passed : 0;
-}
-
 static long disk_open(void) {
     WCHAR windows[MAX_PATH], path[] = L"\\\\.\\C:";
     if (!GetSystemWindowsDirectoryW(windows, MAX_PATH)) return GetLastError();
@@ -340,7 +446,7 @@ static void friendly_name(WCHAR *to, const WCHAR *name, UINT32 n) {
     if (n == 8 && same_name(name, L"vmmemWSL", 8)) { lstrcpyW(to, L"WSL"); return; }
     int cut = n > 47;
     if (cut) n = 46;
-    for (UINT32 i = 0; i < n; i++) to[i] = name[i] < 32 || name[i] > 126 ? L'?' : name[i];  /* no other glyphs baked in */
+    for (UINT32 i = 0; i < n; i++) to[i] = name[i] < 32 || name[i] > 126 ? L'?' : name[i];  /* the characters glyph() knows */
     if (to[0] >= 'a' && to[0] <= 'z') to[0] -= 32;
     if (cut) to[n++] = 0x2026;
     to[n] = 0;
@@ -394,7 +500,15 @@ API int read_apps(AppList *list, UINT32 *size) {
 
 /* ---------------------------------------------------------------- text */
 
-typedef struct { BYTE first, count; } Font;  /* U+E000 is "RA" as one glyph */
+/* Glyphs are drawn by GDI from the fonts of the Windows it runs on, once each, and kept as coverage 0..64. */
+enum { ASCII = 95, GLYPHS = ASCII + 6 };
+static const WCHAR more_glyphs[] = L"\x00b0\x00b7\x2191\x2193\x2013\x2026";  /* degree, middle dot, arrows, dash, ellipsis */
+typedef struct { BYTE *bits; short advance, x, y, w, h; BYTE known; } Glyph;
+typedef struct { const WCHAR *face, *older; int size, made_for; HFONT handle; Glyph glyphs[GLYPHS]; } Font;
+#define SEMIBOLD(kind) L"Segoe UI Variable " kind L" Semibold", L"Segoe UI Semibold"  /* the second is for Windows 10 */
+API Font label_font = {SEMIBOLD(L"Small"), 15}, detail_font = {L"Segoe UI Variable Small", L"Segoe UI", 14},
+            value_font = {SEMIBOLD(L"Display"), 30}, key_font = {SEMIBOLD(L"Small"), 13},
+            figure_font = {SEMIBOLD(L"Text"), 18}, net_font = {L"Segoe UI Variable Small", L"Segoe UI", 13};
 
 static WCHAR *put(WCHAR *to, const WCHAR *text) { while (*text) *to++ = *text++; *to = 0; return to; }
 
@@ -424,12 +538,56 @@ static WCHAR *put_speed(WCHAR *to, double bps) {
     return put(put_int(to, round_even(bps / 1024)), L" KB/s");
 }
 
-static const Glyph *glyph(Font f, WCHAR c) {
-    for (const Glyph *g = glyphs + f.first, *end = g + f.count; g < end; g++) if (g->c == c) return g;
-    return glyphs + f.first;
+static HDC font_dc(void) {
+    static HDC dc;
+    if (!dc) dc = CreateCompatibleDC(NULL);
+    return dc;
 }
 
-static int text_width(Font f, const WCHAR *text) {
+static HFONT font_make(const WCHAR *face, int size) {
+    return CreateFontW(-S(size), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, face);
+}
+
+/* Starts the font over when the scale changed. */
+static void font_ready(Font *f) {
+    WCHAR got[LF_FACESIZE];
+    if (f->made_for == scale) return;
+    if (f->handle) DeleteObject(f->handle);
+    for (int i = 0; i < GLYPHS; i++) if (f->glyphs[i].bits) HeapFree(GetProcessHeap(), 0, f->glyphs[i].bits);
+    memset(f->glyphs, 0, sizeof f->glyphs);
+    f->handle = font_make(f->face, f->size);
+    HGDIOBJ before = SelectObject(font_dc(), f->handle);
+    int found = GetTextFaceW(font_dc(), LF_FACESIZE, got) && !lstrcmpiW(got, f->face);
+    SelectObject(font_dc(), before);
+    if (!found) { DeleteObject(f->handle); f->handle = font_make(f->older, f->size); }
+    f->made_for = scale;
+}
+
+static const Glyph *glyph(Font *f, WCHAR c) {
+    static const MAT2 as_is = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+    int at = c - 32;
+    if (c < 32 || c > 126) {
+        for (at = ASCII; at < GLYPHS && more_glyphs[at - ASCII] != c; at++) ;
+        if (at == GLYPHS) { c = '?'; at = c - 32; }
+    }
+    font_ready(f);
+    Glyph *g = f->glyphs + at;
+    if (g->known) return g;
+    g->known = 1;
+    GLYPHMETRICS m = {0};
+    HGDIOBJ before = SelectObject(font_dc(), f->handle);
+    DWORD size = GetGlyphOutlineW(font_dc(), c, GGO_GRAY8_BITMAP, &m, 0, NULL, &as_is);
+    if (size != GDI_ERROR) g->advance = m.gmCellIncX;
+    if (size && size != GDI_ERROR && (g->bits = HeapAlloc(GetProcessHeap(), 0, size))) {
+        GetGlyphOutlineW(font_dc(), c, GGO_GRAY8_BITMAP, &m, size, g->bits, &as_is);
+        g->x = (short)m.gmptGlyphOrigin.x; g->y = (short)-m.gmptGlyphOrigin.y;
+        g->w = (short)m.gmBlackBoxX; g->h = (short)m.gmBlackBoxY;
+    }
+    SelectObject(font_dc(), before);
+    return g;
+}
+
+API int text_width(Font *f, const WCHAR *text) {
     int w = 0;
     for (; *text; text++) w += glyph(f, *text)->advance;
     return w;
@@ -442,31 +600,80 @@ static void fill(Canvas *c, int x0, int y0, int x1, int y1, UINT32 colour) {  /*
     for (int y = y0; x0 < x1 && y < y1; y++) __stosd((unsigned long *)c->px + y * c->w + x0, colour, x1 - x0);
 }
 
-static void text_at(Canvas *c, int x, int y, Font f, const WCHAR *text, const UINT32 *ink) {
+/* from + (to - from) * part / 256, for all four channels, two at a time */
+static UINT32 mix(UINT32 from, UINT32 to, unsigned part) {
+    const UINT32 half = 0x00ff00ff;
+    UINT32 a = (from & half) * (256 - part) + (to & half) * part + 0x00800080;
+    UINT32 b = (from >> 8 & half) * (256 - part) + (to >> 8 & half) * part + 0x00800080;
+    return (a >> 8 & half) | (b & ~half);
+}
+
+static void dot(Canvas *c, int x, int y, UINT32 colour, unsigned part) {
+    if (part && x >= 0 && x < c->w && y >= 0 && y < c->h) c->px[y * c->w + x] = mix(c->px[y * c->w + x], colour, part);
+}
+
+static void text_at(Canvas *c, int x, int y, Font *f, const WCHAR *text, UINT32 colour) {
     for (; *text; text++) {
         const Glyph *g = glyph(f, *text);
-        const BYTE *bits = glyph_bits + g->bits;
-        for (int j = 0; j < g->h; j++) {
-            UINT32 *to = c->px + (y + g->y + j) * c->w + x + g->x;
-            for (int i = 0; i < g->w; i++, bits++) if (*bits && x + g->x + i < c->w) to[i] = ink[*bits];
-        }
+        const BYTE *bits = g->bits;
+        for (int j = 0; j < g->h; j++, bits += (g->w + 3) & ~3)
+            for (int i = 0; i < g->w; i++) dot(c, x + g->x + i, y + g->y + j, colour, bits[i] * 4);
         x += g->advance;
     }
 }
 
-/* A rounded bar whose last pixel is x + extent. */
-static void bar(Canvas *c, int x, int y, int extent, const signed char *insets, int rows, UINT32 colour) {
-    for (int j = 0; j < rows; j++) fill(c, x + insets[2 * j], y + j, x + extent + 1 - insets[2 * j + 1], y + j + 1, colour);
+/* How much of the pixel at (x, y) lies inside a circle around (cx, cy): 0..256. */
+static unsigned in_circle(int x, int y, double cx, double cy, double radius) {
+    double dx = x + 0.5 - cx, dy = y + 0.5 - cy, square = dx * dx + dy * dy;
+    double part = radius + 0.5 - _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(square)));
+    return (unsigned)(max(0, min(part, 1)) * 256);
 }
+
+static void round_rect(Canvas *c, int x, int y, int w, int h, int radius, UINT32 colour) {
+    radius = min(radius, w / 2);
+    for (int j = 0; j < h; j++) {
+        int far_y = j < radius ? radius : j >= h - radius ? h - radius : -1, side = far_y < 0 ? 0 : radius;
+        fill(c, x + side, y + j, x + w - side, y + j + 1, colour);
+        for (int i = 0; i < side; i++) {
+            unsigned part = in_circle(i, j, radius, far_y, radius);
+            dot(c, x + i, y + j, colour, part);
+            dot(c, x + w - 1 - i, y + j, colour, part);
+        }
+    }
+}
+
+static void bar(Canvas *c, int x, int y, int w, int h, UINT32 colour) { round_rect(c, x, y, w, h, h / 2, colour); }
 
 /* ---------------------------------------------------------------- panel */
 
-typedef struct { WCHAR value[24], detail[48]; int meter, points; BYTE y[HISTORY]; } RowView;  /* y: line height, 50..86 */
+typedef struct { WCHAR value[24], detail[48]; int meter, points; short y[HISTORY]; } RowView;  /* y: 1/16 pixels below the row's top */
 static double history[PANEL_ROWS][HISTORY];
 static int samples[PANEL_ROWS];
 static RowView shown[PANEL_ROWS];
+static struct { int order[PANEL_ROWS], count, apps, height; } plan;  /* the rows wanted, from the top; apps: list under RAM? */
 
-static void row_view(RowView *v, int row, const Readings *r, double top_y) {
+/* Reads a list like "cpu ram apps". Returns 0 if a word is unknown or nothing is left to show. */
+API int plan_rows(const WCHAR *text) {
+    static const WCHAR *names[PANEL_ROWS] = {L"gpu", L"vram", L"cpu", L"ram", L"network", L"disk"};
+    int ok = 1, seen = 0;
+    memset(&plan, 0, sizeof plan);
+    while (*text) {
+        int n = 0, row = 0;
+        while (*text == ' ' || *text == ',' || *text == '\t') text++;
+        while (text[n] && text[n] != ' ' && text[n] != ',' && text[n] != '\t') n++;
+        if (!n) break;
+        while (row < PANEL_ROWS && !(lstrlenW(names[row]) == n && same_name(names[row], text, n))) row++;
+        if (n == 4 && same_name(text, L"apps", 4)) plan.apps = 1;
+        else if (row == PANEL_ROWS) ok = 0;
+        else if (!(seen >> row & 1)) { seen |= 1 << row; plan.order[plan.count++] = row; }
+        text += n;
+    }
+    plan.apps &= seen >> RAM & 1;
+    plan.height = TOP + plan.count * ROW + (plan.apps ? APPS_HEIGHT : 0) + BOTTOM;
+    return ok && plan.count;
+}
+
+static void row_view(RowView *v, int row, const Readings *r) {
     double level = 0;
     int ok = 1;
     memset(v, 0, sizeof *v);
@@ -476,7 +683,9 @@ static void row_view(RowView *v, int row, const Readings *r, double top_y) {
     case GPU:
         if (!(ok = r->gpu_ok)) break;
         put(put_int(value, r->util), L"%");
-        put(put_int(put(put_int(detail, r->temp), L" \x00b0" L"C  \x00b7  "), round_even(r->milliwatts / 1000.0)), L" W");
+        if (r->temp >= 0) detail = put(put_int(detail, r->temp), L" \x00b0" L"C");
+        if (r->temp >= 0 && r->milliwatts >= 0) detail = put(detail, L"  \x00b7  ");
+        if (r->milliwatts >= 0) put(put_int(detail, round_even(r->milliwatts / 1000.0)), L" W");
         level = r->util / 100.0;
         break;
     case VRAM:
@@ -514,164 +723,169 @@ static void row_view(RowView *v, int row, const Readings *r, double top_y) {
         top = 1048576;
         for (int i = 0; i < samples[row]; i++) top = max(top, h[i]);
     } else {
-        v->meter = max(round_even((RIGHT - LEFT) * min(level, 1)), 3);  /* a transfer speed has no full mark */
+        v->meter = max(round_even(S(RIGHT - LEFT) * min(level, 1)), S(4));  /* a transfer speed has no full mark */
     }
     if (row == DISK_ROW && r->disk_total)  /* how full the drive is, under the graph of its activity */
-        v->meter = max(round_even((RIGHT - LEFT) * (1 - (double)r->disk_free / (double)r->disk_total)), 3);
+        v->meter = max(round_even(S(RIGHT - LEFT) * (1 - (double)r->disk_free / (double)r->disk_total)), S(4));
     v->points = samples[row];
-    for (int i = 0; i < v->points; i++) v->y[i] = (BYTE)((int)(top_y + 86 - min(h[i] / top, 1) * 36) - (int)top_y);
+    for (int i = 0; i < v->points; i++) v->y[i] = (short)round_even((S(86) - min(h[i] / top, 1) * S(36)) * 16);
 }
 
-static void draw_graph(Canvas *c, int y, const RowView *v) {
-    const double step = (double)(RIGHT - LEFT) / (HISTORY - 1);
-    int n = v->points, x[HISTORY];
+/* Column by column: the shade below the line, then the line with soft edges. */
+static void draw_graph(Canvas *c, int top, const RowView *v) {
+    const double left = S(LEFT), step = (double)S(RIGHT - LEFT) / (HISTORY - 1), thick = max(scale, 100) / 100.0;
+    int n = v->points, right = S(LEFT) + S(RIGHT - LEFT), base = top + S(88);
     if (n < 2) return;
-    for (int i = 0; i < n; i++) x[i] = (int)(RIGHT - (n - 1 - i) * step);
-    for (int i = 0; i + 1 < n; i++) {  /* the shade under the line, column by column */
-        int dx = x[i + 1] - x[i], dy = v->y[i + 1] - v->y[i];
-        for (int k = 0; k <= dx; k++) {
-            /* where the line enters the pixel column, on its higher side: floor(num / (2 * dx)) + 1 */
-            int num = (2 * k - (dy > 0 ? 1 : -1)) * dy, down = dy ? (num + 256 * 2 * dx) / (2 * dx) - 256 + 1 : 0;
-            down = max(down, min(dy, 0));
-            UINT32 *to = c->px + (y + v->y[i] + down) * c->w + x[i] + k;
-            for (int rows = 88 - v->y[i] - down; rows > 0; rows--, to += c->w) *to = CARD_FILL;
+    double start = right - (n - 1) * step;
+    for (int x = max((int)start, (int)left); x < right; x++) {
+        double at = max((x + 0.5 - start) / step, 0);
+        int i = min((int)at, n - 2);
+        double from = v->y[i] / 16.0, slope = (v->y[i + 1] / 16.0 - from) / step, y = top + from + slope * step * (at - i);
+        /* A steep line covers more of a column, but never goes past where it passes through this one. */
+        double reach = thick * _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(1 + slope * slope)));
+        reach = min(reach, thick + (slope < 0 ? -slope : slope) / 2);
+        double high = y - reach, low = min(y + reach, base);
+        fill(c, x, (int)y, x + 1, base, CARD_FILL);
+        for (int row = (int)high; row < low; row++) {
+            double part = min(low, row + 1) - max(high, row);
+            dot(c, x, row, ACCENT, (unsigned)(max(0, part) * 256));
         }
     }
-    for (int i = 0; i + 1 < n; i++) {
-        const signed char *s = line_spans + line_index[(x[i + 1] - x[i] - 6) * 73 + v->y[i + 1] - v->y[i] + 36];
-        int at = y + v->y[i] + s[0], rows = s[1];
-        for (s += 2; rows--; at++, s += 2) fill(c, x[i] + s[0], at, x[i] + s[1], at + 1, ACCENT);
-    }
 }
 
-static void draw_apps(Canvas *c, const AppList *apps) {
-    static const Font font = DETAIL;
-    fill(c, CORNER, APPS_TOP, WIDTH - CORNER, APPS_TOP + APPS_HEIGHT, CARD);
+static void draw_apps(Canvas *c, int top, const AppList *apps) {
+    fill(c, S(CORNER), top, c->w - S(CORNER), top + S(APPS_HEIGHT), CARD);
     for (int i = 0; i < apps->count; i++) {
         WCHAR value[24], name[50];
-        int y = APPS_TOP + 17 + i * APP_LINE, n = lstrlenW(apps->name[i]);
+        int y = top + S(17 + i * APP_LINE), n = lstrlenW(apps->name[i]);
         put(put_tenths(value, in_gb(apps->bytes[i], 10)), L" GB");
-        int start = RIGHT - text_width(font, value);
+        int start = S(RIGHT) - text_width(&detail_font, value);
         lstrcpyW(name, apps->name[i]);
-        while (n > 1 && LEFT + text_width(font, name) > start - 16) { name[--n] = 0; name[n - 1] = 0x2026; }
-        text_at(c, LEFT, y, font, name, ON_CARD_DETAIL);
-        text_at(c, start, y, font, value, ON_CARD_LABEL);
+        while (n > 1 && S(LEFT) + text_width(&detail_font, name) > start - S(16)) { name[--n] = 0; name[n - 1] = 0x2026; }
+        text_at(c, S(LEFT), y, &detail_font, name, GREY(150));
+        text_at(c, start, y, &detail_font, value, GREY(190));
     }
 }
 
-/* Draws the rows that changed; returns the first and last + 1 pixel row touched, or an empty range. */
+/* Draws the rows that changed, S(WIDTH) x S(plan.height) at the current scale; returns the first and last + 1 pixel
+   row touched, or an empty range. */
 API void draw_panel(const Readings *r, const AppList *apps, UINT32 *px, int all, int *from, int *to) {
-    static const WCHAR *names[PANEL_ROWS] = {L"GPU", L"V\xe000M", L"CPU", L"\xe000M", L"Network", L"Disk"};
-    static const BYTE place[PANEL_ROWS] = {0, 1, 2, 3, 5, 4};  /* the disk goes above the network */
-    static const Font label = LABEL, detail = DETAIL, value = VALUE;
+    static const WCHAR *names[PANEL_ROWS] = {L"GPU", L"VRAM", L"CPU", L"RAM", L"Network", L"Disk"};
     static RowView v;
     static AppList apps_shown;
-    Canvas c = {px, WIDTH, HEIGHT};
-    *from = HEIGHT;
+    Canvas c = {px, S(WIDTH), S(plan.height)};
+    int place = TOP, inset = S(CORNER);
+    *from = c.h;
     *to = 0;
     if (all) {
-        fill(&c, 1, 1, WIDTH - 1, HEIGHT - 1, CARD);
-        fill(&c, CORNER, 0, WIDTH - CORNER, 1, EDGE);
-        fill(&c, CORNER, HEIGHT - 1, WIDTH - CORNER, HEIGHT, EDGE);
-        for (int y = CORNER; y < HEIGHT - CORNER; y++) px[y * WIDTH] = px[y * WIDTH + WIDTH - 1] = EDGE;
-        for (int y = 0; y < 2 * CORNER; y++)
-            for (int x = 0; x < 2 * CORNER; x++)
-                px[(y < CORNER ? y : HEIGHT - 2 * CORNER + y) * WIDTH + (x < CORNER ? x : WIDTH - 2 * CORNER + x)] =
-                    corners[y * 2 * CORNER + x];
+        int line = max(S(1), 1);
+        memset(px, 0, (size_t)c.w * c.h * 4);
+        round_rect(&c, 0, 0, c.w, c.h, S(CORNER - 1), CARD_EDGE);
+        round_rect(&c, line, line, c.w - 2 * line, c.h - 2 * line, S(CORNER - 1) - line, CARD);
     }
-    for (int i = 0; i < PANEL_ROWS; i++) {
-        int y = 18 + place[i] * ROW + (i > RAM ? APPS_HEIGHT : 0);
-        row_view(&v, i, r, y);
-        if (!all && !memcmp(&v, &shown[i], sizeof v)) continue;
-        shown[i] = v;
-        fill(&c, CORNER, y, WIDTH - CORNER, y + 96, CARD);
-        text_at(&c, LEFT, y + 18, label, names[i], ON_CARD_LABEL);
-        text_at(&c, RIGHT - text_width(value, v.value), y + 26, value, v.value, ON_CARD_VALUE);
-        text_at(&c, LEFT, y + 38, detail, v.detail, ON_CARD_DETAIL);
-        draw_graph(&c, y, &v);
-        if (v.meter >= 0) {
-            bar(&c, LEFT, y + 92, RIGHT - LEFT, panel_bar, PANEL_BAR_ROWS, CARD_TRACK);
-            bar(&c, LEFT, y + 92, v.meter, panel_bar, PANEL_BAR_ROWS, ACCENT);
+    for (int i = 0; i < plan.count; i++) {
+        int row = plan.order[i], y = S(place), end = y + S(ROW_DRAWN);
+        row_view(&v, row, r);
+        if (all || memcmp(&v, &shown[row], sizeof v)) {
+            shown[row] = v;
+            fill(&c, inset, y, c.w - inset, end, CARD);
+            text_at(&c, S(LEFT), y + S(18), &label_font, names[row], GREY(190));
+            text_at(&c, S(RIGHT) - text_width(&value_font, v.value), y + S(26), &value_font, v.value, GREY(255));
+            text_at(&c, S(LEFT), y + S(38), &detail_font, v.detail, GREY(150));
+            draw_graph(&c, y, &v);
+            if (v.meter >= 0) {
+                bar(&c, S(LEFT), y + S(92), S(RIGHT - LEFT), end - y - S(92), CARD_TRACK);
+                bar(&c, S(LEFT), y + S(92), v.meter, end - y - S(92), ACCENT);
+            }
+            *from = min(*from, y);
+            *to = max(*to, end);
         }
-        *from = min(*from, y);
-        *to = max(*to, y + 96);
+        place += ROW;
+        if (row != RAM || !plan.apps) continue;
+        y = S(place - ROW + 100);
+        if (all || memcmp(apps, &apps_shown, sizeof apps_shown)) {
+            draw_apps(&c, y, apps);
+            apps_shown = *apps;
+            *from = min(*from, y);
+            *to = max(*to, y + S(APPS_HEIGHT));
+        }
+        place += APPS_HEIGHT;
     }
-    if (all || memcmp(apps, &apps_shown, sizeof apps_shown)) {
-        draw_apps(&c, apps);
-        apps_shown = *apps;
-        *from = min(*from, APPS_TOP);
-        *to = max(*to, APPS_TOP + APPS_HEIGHT);
-    }
-    if (all) { *from = 0; *to = HEIGHT; }
+    if (all) { *from = 0; *to = c.h; }
 }
 
 /* ---------------------------------------------------------------- strip */
 
 /* Fixed cell widths, so nothing shifts as the numbers change. */
-static const short cell_width[ROWS] = {112, 92, 80, 92, 88};
-typedef struct { int width; WCHAR value[ROWS][16], up[16]; short meter[ROWS]; } StripView;
+static const short cell_width[STRIP_ROWS] = {112, 92, 80, 92, 88};
+typedef struct { int width; WCHAR value[STRIP_ROWS][16], up[16]; short meter[STRIP_ROWS]; } StripView;
 static StripView strip_shown;
 
 /* Drops the least important readings until the rest fit; returns a bit per cell kept. */
 API unsigned fit(int room) {
-    static const BYTE drop[ROWS] = {NET_ROW, VRAM, RAM, CPU, GPU};
-    unsigned keep = (1 << ROWS) - 1;
+    static const BYTE drop[STRIP_ROWS] = {NET_ROW, VRAM, RAM, CPU, GPU};
+    unsigned keep = (1 << STRIP_ROWS) - 1;
     for (int d = 0; ; d++) {
-        int need = -MIN_GAP;
-        for (int i = 0; i < ROWS; i++) if (keep >> i & 1) need += cell_width[i] + MIN_GAP;
+        int need = -S(MIN_GAP);
+        for (int i = 0; i < STRIP_ROWS; i++) if (keep >> i & 1) need += S(cell_width[i]) + S(MIN_GAP);
         if (!keep || need <= room) return keep;
         keep &= ~(1u << drop[d]);
     }
 }
 
+static void put_short_gb(WCHAR *to, UINT64 bytes) {  /* from 100 on there is no room for a decimal */
+    unsigned tenths = in_gb(bytes, 10);
+    put(tenths < 1000 ? put_tenths(to, tenths) : put_int(to, in_gb(bytes, 1)), L" G");
+}
+
 API void strip_view(StripView *v, const Readings *r, int width) {
     memset(v, 0, sizeof *v);
     v->width = width;
-    for (int i = 0; i < ROWS; i++) { put(v->value[i], L"\x2013"); v->meter[i] = -1; }
+    for (int i = 0; i < STRIP_ROWS; i++) { put(v->value[i], L"\x2013"); v->meter[i] = -1; }
     put(v->up, L"\x2013");
-    double level[ROWS] = {-1, -1, -1, -1, -1};
+    double level[STRIP_ROWS] = {-1, -1, -1, -1, -1};
     if (r->gpu_ok) {
-        put(put_int(put(put_int(v->value[GPU], r->util), L"%  "), r->temp), L"\x00b0");
-        put(put_tenths(v->value[VRAM], in_gb(r->vram_used, 10)), L" G");
+        WCHAR *end = put(put_int(v->value[GPU], r->util), L"%");
+        if (r->temp >= 0) put(put_int(put(end, L"  "), r->temp), L"\x00b0");
+        put_short_gb(v->value[VRAM], r->vram_used);
         level[GPU] = r->util / 100.0;
         level[VRAM] = (double)r->vram_used / (double)r->vram_total;
     }
     if (r->cpu_ok) { put(put_int(v->value[CPU], round_even(r->load)), L"%"); level[CPU] = r->load / 100; }
     if (r->ram_ok) {
-        put(put_tenths(v->value[RAM], in_gb(r->ram_used, 10)), L" G");
+        put_short_gb(v->value[RAM], r->ram_used);
         level[RAM] = (double)r->ram_used / (double)r->ram_total;
     }
     if (r->net_ok) { put_speed(v->value[NET_ROW], r->down); put_speed(v->up, r->up); }
-    for (int i = 0; i < ROWS; i++)
-        if (level[i] > 0) v->meter[i] = (short)max(round_even((cell_width[i] - 1) * min(level[i], 1)), 2);
+    for (int i = 0; i < STRIP_ROWS; i++)
+        if (level[i] > 0) v->meter[i] = (short)max(round_even(S(cell_width[i]) * min(level[i], 1)), S(3));
 }
 
-/* One row of cells; px is width * STRIP_HEIGHT. */
+/* One row of cells; px is width * S(STRIP_HEIGHT). */
 API void draw_strip(const StripView *v, UINT32 *px) {
-    static const WCHAR *names[ROWS] = {L"GPU", L"V\xe000M", L"CPU", L"\xe000M"};
-    static const Font key = KEY, figure = FIGURE, small = NET;
-    Canvas c = {px, v->width, STRIP_HEIGHT};
+    static const WCHAR *names[STRIP_ROWS] = {L"GPU", L"VRAM", L"CPU", L"RAM"};
+    Canvas c = {px, v->width, S(STRIP_HEIGHT)};
     unsigned keep = fit(v->width);
-    int used = 0, count = 0;
-    for (int i = 0; i < ROWS; i++) if (keep >> i & 1) { used += cell_width[i]; count++; }
-    double gap = min((double)(v->width - used) / max(count - 1, 1), MAX_GAP);
+    int used = 0, count = 0, thick = S(3);
+    for (int i = 0; i < STRIP_ROWS; i++) if (keep >> i & 1) { used += S(cell_width[i]); count++; }
+    double gap = min((double)(v->width - used) / max(count - 1, 1), S(MAX_GAP));
     int x = round_even((v->width - used - gap * (count - 1)) / 2);
-    fill(&c, 0, 0, v->width, STRIP_HEIGHT, STRIP_BASE);
-    for (int i = 0; i < ROWS; i++) {
+    fill(&c, 0, 0, c.w, c.h, STRIP_BASE);
+    for (int i = 0; i < STRIP_ROWS; i++) {
         if (!(keep >> i & 1)) continue;
-        int end = x + cell_width[i];
+        int end = x + S(cell_width[i]);
         if (i == NET_ROW) {  /* two quiet lines, like the clock beside it */
             for (int k = 0; k < 2; k++) {
                 const WCHAR *text = k ? v->up : v->value[i], *arrow = k ? L"\x2191" : L"\x2193";
-                int start = end - text_width(small, text), y = k ? 25 : 9;
-                text_at(&c, start, y, small, text, ON_STRIP_NET);
-                text_at(&c, start - 5 - text_width(small, arrow), y, small, arrow, ON_STRIP_ARROW);
+                int start = end - text_width(&net_font, text), y = S(k ? 30 : 14);
+                text_at(&c, start, y, &net_font, text, GREY(230));
+                text_at(&c, start - S(5) - text_width(&net_font, arrow), y, &net_font, arrow, ACCENT);
             }
         } else {
-            text_at(&c, x, 23, key, names[i], ON_STRIP_KEY);
-            text_at(&c, end - text_width(figure, v->value[i]), 23, figure, v->value[i], ON_STRIP_VALUE);
-            bar(&c, x, 29, cell_width[i] - 1, strip_bar, STRIP_BAR_ROWS, STRIP_TRACK);
-            if (v->meter[i] >= 0) bar(&c, x, 29, v->meter[i], strip_bar, STRIP_BAR_ROWS, ACCENT);
+            text_at(&c, x, S(23), &key_font, names[i], GREY(190));
+            text_at(&c, end - text_width(&figure_font, v->value[i]), S(23), &figure_font, v->value[i], GREY(255));
+            bar(&c, x, S(29), end - x, thick, STRIP_TRACK);
+            if (v->meter[i] >= 0) bar(&c, x, S(29), v->meter[i], thick, ACCENT);
         }
         x = round_even(end + gap);
     }
@@ -680,9 +894,56 @@ API void draw_strip(const StripView *v, UINT32 *px) {
 /* How far icons reach into the lower row of a picture of the icon area (blank = all zero). */
 API int used_width(const UINT32 *px, int w, int h) {
     int used = 0;
-    for (int y = h / 2 + 4; y < h; y++)
+    for (int y = h / 2 + S(4); y < h; y++)
         for (int x = w - 1; x >= used; x--) if (px[y * w + x]) used = x + 1;
     return used;
+}
+
+/* ---------------------------------------------------------------- settings */
+
+enum { AUTO = 0, MAIN = -1 };  /* or the number of a monitor, counted from the left */
+#define ALL_ROWS L"gpu vram cpu ram apps disk network"
+typedef struct { int panel, strip, monitor, at_left, at_bottom, margin_x, margin_y, scale; } Settings;
+static Settings set = {1, 1, AUTO, 0, 0, 50, 60, 0};
+
+static int is_text(const WCHAR *a, const WCHAR *b) { return !lstrcmpiW(a, b); }
+
+/* Whatever is missing or makes no sense keeps its default; the log says so. */
+API void read_settings(Settings *to, const WCHAR *path) {
+    static const WCHAR part[] = L"widget";
+    WCHAR text[128];
+    int ok = 1, n;
+    to->panel = GetPrivateProfileIntW(part, L"panel", 1, path) != 0;
+    to->strip = GetPrivateProfileIntW(part, L"strip", 1, path) != 0;
+    n = GetPrivateProfileIntW(part, L"margin_x", 50, path);
+    to->margin_x = n >= 0 && n <= 10000 ? n : (ok = 0, 50);
+    n = GetPrivateProfileIntW(part, L"margin_y", 60, path);
+    to->margin_y = n >= 0 && n <= 10000 ? n : (ok = 0, 60);
+    n = GetPrivateProfileIntW(part, L"scale", 0, path);
+    to->scale = !n || (n >= 50 && n <= 400) ? n : (ok = 0, 0);
+    GetPrivateProfileStringW(part, L"monitor", L"auto", text, 128, path);
+    n = GetPrivateProfileIntW(part, L"monitor", 0, path);
+    to->monitor = is_text(text, L"auto") ? AUTO : is_text(text, L"main") ? MAIN : n > 0 && n <= 64 ? n : (ok = 0, AUTO);
+    GetPrivateProfileStringW(part, L"corner", L"top-right", text, 128, path);
+    to->at_left = is_text(text, L"top-left") || is_text(text, L"bottom-left");
+    to->at_bottom = is_text(text, L"bottom-left") || is_text(text, L"bottom-right");
+    if (!to->at_left && !to->at_bottom && !is_text(text, L"top-right")) ok = 0;
+    GetPrivateProfileStringW(part, L"rows", ALL_ROWS, text, 128, path);
+    if (!plan_rows(text)) { ok = 0; if (!plan.count) plan_rows(ALL_ROWS); }
+    if (!ok) log_line("A setting in resource-widget.ini was not understood", 0);
+}
+
+/* The panel's scale and place on a monitor: the monitor's own scaling unless set, smaller if it would not fit. */
+API int place_panel(const Settings *s, const RECT *work, int dpi, POINT *at) {
+    int w = work->right - work->left, h = work->bottom - work->top;
+    int percent = s->scale ? s->scale : (dpi * 100 + 48) / 96;
+    percent = min(percent, min(w * 100 / (WIDTH + 20), h * 100 / (plan.height + 20)));
+    percent = max(percent, 50);
+    int width = (WIDTH * percent + 50) / 100, height = (plan.height * percent + 50) / 100;
+    int x = min(s->margin_x * percent / 100, max(w - width, 0)), y = min(s->margin_y * percent / 100, max(h - height, 0));
+    at->x = s->at_left ? work->left + x : work->right - width - x;
+    at->y = s->at_bottom ? work->bottom - height - y : work->top + y;
+    return percent;
 }
 
 /* ---------------------------------------------------------------- windows */
@@ -707,10 +968,10 @@ static int surface_make(Surface *s, int w, int h) {
     return 1;
 }
 
-static struct { HWND hwnd; Surface image; POINT at; int repaint; } panel = {.repaint = 1};
-static struct { HWND hwnd, owner; Surface image; POINT at; int stale; } strip;
+static struct { HWND hwnd; Surface image; POINT at; int scale, repaint; } panel = {.repaint = 1};
+static struct { HWND hwnd, owner; Surface image; POINT at; int scale, stale; } strip;
 static struct { int due, age, ok, used; RECT area; } icons;
-static struct { RECT monitor; int monitor_age, taskbar_age; HWND taskbar; } layout;
+static struct { POINT at; int scale, monitor_age, taskbar_age; HWND taskbar; } layout;
 static UINT shell_hook;
 static ULONGLONG settle_until;  /* until then the strip follows the taskbar every SETTLE_STEP_MS */
 
@@ -760,7 +1021,7 @@ static int panel_window(void) {
     HWND desktop = FindWindowW(L"Progman", NULL);
     panel.hwnd = NULL;
     if (!desktop) return 0;
-    panel.hwnd = CreateWindowExW(STYLES, L"ResourceWidget", L"Resource widget", WS_POPUP, 0, 0, WIDTH, HEIGHT, desktop,
+    panel.hwnd = CreateWindowExW(STYLES, L"ResourceWidget", L"Resource widget", WS_POPUP, 0, 0, 1, 1, desktop,
                                  NULL, NULL, NULL);
     if (!check(F_WINDOW, panel.hwnd != NULL, "Creating a window failed", GetLastError())) return 0;
     RegisterShellHookWindow(panel.hwnd);
@@ -771,41 +1032,76 @@ static int panel_window(void) {
     return 1;
 }
 
-static BOOL CALLBACK each_monitor(HMONITOR monitor, HDC dc, RECT *r, LPARAM found) {
-    if (r->bottom - r->top <= r->right - r->left) return TRUE;
-    *(RECT *)found = *r;
-    return FALSE;
+typedef struct { HMONITOR handle; RECT r; int main; } Monitor;
+typedef struct { Monitor list[16]; int count; } Monitors;
+
+static BOOL CALLBACK each_monitor(HMONITOR monitor, HDC dc, RECT *r, LPARAM to) {
+    Monitors *all = (Monitors *)to;
+    Monitor m = {monitor, *r, !r->left && !r->top};  /* the main one starts at 0, 0 by definition */
+    int i = all->count;
+    if (i == 16) return FALSE;
+    for (; i && (all->list[i - 1].r.left > r->left || (all->list[i - 1].r.left == r->left && all->list[i - 1].r.top > r->top)); i--)
+        all->list[i] = all->list[i - 1];
+    all->list[i] = m;
+    all->count++;
+    return TRUE;
 }
 
-static RECT monitor_rect(HWND hwnd) {
+/* The monitor for the panel among those sorted from the left. auto: a portrait one, which has room to spare, else the
+   main one. A number that is not there (unplugged) also gives the main one. */
+API int choose_monitor(const Monitors *all, int wanted) {
+    int main = 0;
+    for (int i = 0; i < all->count; i++) if (all->list[i].main) main = i;
+    if (wanted > 0) return wanted <= all->count ? wanted - 1 : main;
+    if (wanted == AUTO)
+        for (int i = 0; i < all->count; i++)
+            if (all->list[i].r.bottom - all->list[i].r.top > all->list[i].r.right - all->list[i].r.left) return i;
+    return main;
+}
+
+static int find_place(void) {
+    Monitors all = {0};
     MONITORINFO info = {sizeof info};
-    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info);
-    return info.rcMonitor;
+    UINT dpi = 96, dpi_y;
+    EnumDisplayMonitors(NULL, NULL, each_monitor, (LPARAM)&all);
+    if (!all.count) return 0;
+    HMONITOR chosen = all.list[choose_monitor(&all, set.monitor)].handle;
+    if (!GetMonitorInfoW(chosen, &info)) return 0;
+    GetDpiForMonitor(chosen, MDT_EFFECTIVE_DPI, &dpi, &dpi_y);
+    return place_panel(&set, &info.rcWork, dpi, &layout.at);
 }
 
-/* A two-row horizontal taskbar on a portrait monitor? */
+/* A horizontal taskbar with two rows? Sets the scale to that taskbar's. */
 static int fits_strip(HWND tb, RECT *r) {
     if (!GetWindowRect(tb, r)) return 0;
-    RECT m = monitor_rect(tb);
-    return m.bottom - m.top > m.right - m.left && r->bottom - r->top >= TWO_ROW_TASKBAR
-           && r->right - r->left > r->bottom - r->top;
+    scale = max((int)GetDpiForWindow(tb), 96) * 100 / 96;
+    return r->bottom - r->top >= S(TWO_ROW_TASKBAR) && r->right - r->left > r->bottom - r->top;
 }
 
 /* Looking through all windows takes 1.1 million cycles, checking a known one 10 thousand. */
-static HWND portrait_taskbar(RECT *r) {
+static HWND two_row_taskbar(RECT *r) {
     if (layout.taskbar && fits_strip(layout.taskbar, r)) return layout.taskbar;
     if (!layout.taskbar && layout.taskbar_age && --layout.taskbar_age) return NULL;
     layout.taskbar_age = RECHECK_TICKS;
-    HWND tb = NULL;
+    HWND tb = FindWindowW(L"Shell_TrayWnd", NULL);
+    if (tb && fits_strip(tb, r)) return layout.taskbar = tb;
+    tb = NULL;
     while ((tb = FindWindowExW(NULL, tb, L"Shell_SecondaryTrayWnd", NULL)) && !fits_strip(tb, r)) ;
     return layout.taskbar = tb;
+}
+
+/* The window with the app icons sits one level deeper on the main taskbar than on the others. */
+API HWND icon_window(HWND tb) {
+    HWND in = FindWindowExW(tb, NULL, L"WorkerW", NULL), bands = FindWindowExW(tb, NULL, L"ReBarWindow32", NULL);
+    if (bands) in = FindWindowExW(bands, NULL, L"MSTaskSwWClass", NULL);
+    return in ? FindWindowExW(in, NULL, L"MSTaskListWClass", NULL) : NULL;
 }
 
 /* Finds how far app icons reach into the lower row. The taskbar paints them itself, so the strip is not in the
    picture (MSAA and UI Automation see no buttons on such taskbars). That costs Explorer about 2 ms, so it is asked
    when windows opened, closed or were activated, and every RECHECK_TICKS for what sends no message (pinning). */
 static int read_icons(HWND tb) {
-    HWND list = FindWindowExW(FindWindowExW(tb, NULL, L"WorkerW", NULL), NULL, L"MSTaskListWClass", NULL);
+    HWND list = icon_window(tb);
     RECT area;
     if (!list || !GetWindowRect(list, &area)) {
         icons.ok = 0;
@@ -849,7 +1145,7 @@ API void stack_strip(void) {
 
 static void tick_strip(const Readings *r) {
     RECT tb_rect, tray_rect;
-    HWND tb = portrait_taskbar(&tb_rect);
+    HWND tb = set.strip ? two_row_taskbar(&tb_rect) : NULL;
     if (!tb) {
         if (strip.hwnd) show(strip.hwnd, 0);
         return;
@@ -858,45 +1154,46 @@ static void tick_strip(const Readings *r) {
     HWND tray = FindWindowExW(tb, NULL, L"TrayNotifyWnd", NULL);
     /* If the icons cannot be read, show nothing over them. */
     if (!read_icons(tb) || !tray || !GetWindowRect(tray, &tray_rect)) { show(strip.hwnd, 0); return; }
-    POINT at = {tb_rect.left + STRIP_LEFT, tb_rect.bottom - STRIP_HEIGHT - 2};
-    if (icons.used) at.x = max(at.x, icons.area.left + icons.used + STRIP_PAD);
-    int width = tray_rect.left - STRIP_PAD - at.x;
+    /* The icons start after the Start button; those wrapped to the lower row push the strip along. */
+    POINT at = {icons.area.left + icons.used + S(STRIP_PAD), tb_rect.bottom - S(STRIP_HEIGHT) - S(2)};
+    int width = tray_rect.left - S(STRIP_PAD) - at.x;
     if (!fit(width)) { show(strip.hwnd, 0); return; }
     static StripView v;
     strip_view(&v, r, width);
-    if (strip.stale || at.x != strip.at.x || at.y != strip.at.y || memcmp(&v, &strip_shown, sizeof v)) {
+    if (strip.stale || scale != strip.scale || at.x != strip.at.x || at.y != strip.at.y || memcmp(&v, &strip_shown, sizeof v)) {
         strip.stale = 1;
-        if (check(F_PAINT, surface_make(&strip.image, width, STRIP_HEIGHT), "No memory for a picture", GetLastError())) {
+        if (check(F_PAINT, surface_make(&strip.image, width, S(STRIP_HEIGHT)), "No memory for a picture", GetLastError())) {
             draw_strip(&v, strip.image.px);
             strip.stale = !paint(strip.hwnd, &strip.image, at, NULL);
         }
         if (strip.stale) { show(strip.hwnd, 0); return; }
         strip_shown = v;
         strip.at = at;
+        strip.scale = scale;
     }
     stack_strip();
     show(strip.hwnd, 1);
 }
 
 static void tick_panel(const Readings *r) {
-    RECT m, dirty = {0, 0, WIDTH, 0};
-    if (--layout.monitor_age < 0) {
+    if (set.panel && --layout.monitor_age < 0) {
         layout.monitor_age = RECHECK_TICKS;
-        SetRectEmpty(&layout.monitor);
-        EnumDisplayMonitors(NULL, NULL, each_monitor, (LPARAM)&layout.monitor);
+        layout.scale = find_place();
     }
-    m = layout.monitor;
-    if (!show(panel.hwnd, m.right != m.left)) return;
-    POINT at = {m.right - WIDTH - MARGIN_RIGHT, m.top + MARGIN_TOP};
-    if (!panel.image.bitmap || at.x != panel.at.x || at.y != panel.at.y) panel.repaint = 1;
-    if (!check(F_PAINT, surface_make(&panel.image, WIDTH, HEIGHT), "No memory for a picture", GetLastError())) return;
+    if (!show(panel.hwnd, layout.scale > 0)) return;
+    scale = layout.scale;
+    RECT dirty = {0, 0, S(WIDTH), 0};
+    POINT at = layout.at;
+    if (!panel.image.bitmap || scale != panel.scale || at.x != panel.at.x || at.y != panel.at.y) panel.repaint = 1;
+    if (!check(F_PAINT, surface_make(&panel.image, S(WIDTH), S(plan.height)), "No memory for a picture", GetLastError())) return;
     static AppList apps;
     static UINT32 apps_size = 0x100000;
     static int apps_age;
-    if (--apps_age < 0) { read_apps(&apps, &apps_size); apps_age = RECHECK_TICKS - 1; }
+    if (plan.apps && --apps_age < 0) { read_apps(&apps, &apps_size); apps_age = RECHECK_TICKS - 1; }
     draw_panel(r, &apps, panel.image.px, panel.repaint, (int *)&dirty.top, (int *)&dirty.bottom);
     if (dirty.top < dirty.bottom) panel.repaint = !paint(panel.hwnd, &panel.image, at, panel.repaint ? NULL : &dirty);
     panel.at = at;
+    panel.scale = scale;
 }
 
 static void tick(void) {
@@ -921,6 +1218,8 @@ static int register_classes(void) {
 }
 
 #ifdef TEST
+API void test_scale(int percent) { scale = percent; }
+API int test_height(void) { return S(plan.height); }
 API void test_read(Readings *r) { read_gpu(r); read_cpu(r); read_ram(r); read_net(r); read_disk(r); }
 API int test_strip_on(HWND taskbar) { register_classes(); return strip_window(taskbar); }
 API HWND test_strip_window(void) { return strip.hwnd; }
@@ -933,15 +1232,23 @@ API void test_surface_cycle(int n) {
 }
 #else
 void __stdcall start(void) {
+    static WCHAR ini_path[MAX_PATH + 8];
     CreateMutexW(NULL, FALSE, L"ResourceWidget.SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) ExitProcess(0);
     DWORD n = GetModuleFileNameW(NULL, log_path, MAX_PATH);
-    if (n > 4 && n < MAX_PATH) lstrcpyW(log_path + n - 4, L".log"); else log_path[0] = 0;
+    if (n > 4 && n < MAX_PATH) {
+        lstrcpyW(ini_path, log_path);
+        lstrcpyW(ini_path + n - 4, L".ini");
+        lstrcpyW(log_path + n - 4, L".log");
+    } else {
+        log_path[0] = 0;
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     ImmDisableIME((DWORD)-1);  /* no text input here, so no input-method windows */
     if (!register_classes()) { log_line("Stopped: no window class", GetLastError()); ExitProcess(1); }
     shell_hook = RegisterWindowMessageW(L"SHELLHOOK");
     log_line("Started", 0);
+    read_settings(&set, ini_path);
     Readings first = {0};  /* rates need two samples */
     read_cpu(&first);
     read_net(&first);
