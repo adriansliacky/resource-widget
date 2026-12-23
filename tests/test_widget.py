@@ -5,6 +5,8 @@ import os
 import random
 import shutil
 import struct
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -488,24 +490,45 @@ class Windows(unittest.TestCase):
         native.test_strip_on.argtypes = [C.c_void_p]
         self.assertEqual(native.test_strip_on(dead), 0)  # refused, returned, still here
 
-    def test_icon_window_on_both_kinds_of_taskbar(self):
-        user32.CreateWindowExW.restype = C.c_void_p
-        user32.CreateWindowExW.argtypes = [C.c_ulong, C.c_wchar_p, C.c_wchar_p, C.c_ulong] + [C.c_int] * 4 + [C.c_void_p] * 4
-        native.icon_window.argtypes, native.icon_window.restype = [C.c_void_p], C.c_void_p
-        proc_type = C.WINFUNCTYPE(C.c_ssize_t, C.c_void_p, C.c_uint, C.c_size_t, C.c_ssize_t)
+    def taskbar(self, *path):
+        """Windows nested like a taskbar's: (outermost, the one with the icons)."""
+        proc_type = WNDCLASSW._fields_[1][1]
         user32.DefWindowProcW.argtypes, user32.DefWindowProcW.restype = [C.c_void_p, C.c_uint, C.c_size_t, C.c_ssize_t], C.c_ssize_t
+        taskbar = parent = self.window()
+        for name in path + ("MSTaskListWClass",):
+            wc = WNDCLASSW(lpfnWndProc=proc_type(user32.DefWindowProcW), lpszClassName=name)
+            self.made.append(wc)
+            user32.RegisterClassW(C.byref(wc))
+            parent = user32.CreateWindowExW(0, name, "", 0x40000000, 0, 0, 10, 10, parent, None, None, None)
+            self.assertTrue(parent, name)
+        return taskbar, parent
+
+    def test_icon_window_on_both_kinds_of_taskbar(self):
+        native.icon_window.argtypes, native.icon_window.restype = [C.c_void_p], C.c_void_p
+        self.assertIsNone(native.icon_window(self.window()))
         for path in (("WorkerW",), ("ReBarWindow32", "MSTaskSwWClass")):
-            taskbar = parent = self.window()
-            self.assertIsNone(native.icon_window(taskbar))
-            for name in path + ("MSTaskListWClass",):
-                wc = WNDCLASSW()
-                proc = proc_type(user32.DefWindowProcW)
-                wc.lpfnWndProc, wc.lpszClassName = proc, name
-                self.made.append((wc, proc))
-                user32.RegisterClassW(C.byref(wc))
-                parent = user32.CreateWindowExW(0, name, "", 0x40000000, 0, 0, 10, 10, parent, None, None, None)
-                self.assertTrue(parent, name)
-            self.assertEqual(native.icon_window(taskbar), parent)
+            taskbar, icons = self.taskbar(*path)
+            self.assertEqual(native.icon_window(taskbar), icons)
+
+    def test_a_frozen_taskbar_does_not_freeze_the_widget(self):
+        """Explorer can hang for good; PrintWindow then never returned and the widget stopped with it."""
+        code = """if 1:
+            import ctypes as C, sys, time
+            sys.path.insert(0, sys.argv[1])
+            import test_widget as t
+            w = t.Windows()
+            print(w.taskbar("WorkerW")[0], flush=True)
+            time.sleep(20)"""
+        frozen = subprocess.Popen([sys.executable, "-B", "-c", code, os.path.dirname(os.path.abspath(__file__))],
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(frozen.stdout.close)
+        self.addCleanup(frozen.wait)
+        self.addCleanup(frozen.kill)
+        taskbar = int(frozen.stdout.readline())
+        native.read_icons.argtypes = [C.c_void_p]
+        start = time.monotonic()
+        native.read_icons(taskbar)
+        self.assertLess(time.monotonic() - start, 3)
 
     def test_failing_paint_leaks_nothing(self):
         native.test_surface_cycle.argtypes = [C.c_int]

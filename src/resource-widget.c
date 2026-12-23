@@ -20,7 +20,7 @@ enum { INTERVAL_MS = 2000, WIDTH = 480, ROW = 112, ROW_DRAWN = 96, STRIP_ROWS = 
        HISTORY = 70,  /* samples per graph, a bit over two minutes */
        STRIP_HEIGHT = 34, TWO_ROW_TASKBAR = 70, STRIP_PAD = 8, MIN_GAP = 16, MAX_GAP = 30,
        RECHECK_TICKS = 5, REPAINT_TICKS = 32, GPU_RETRY_TICKS = 15, TRIM_TICK = 3, MAX_ADAPTERS = 32,
-       SETTLE_MS = 1000, SETTLE_STEP_MS = 50 };  /* the taskbar moves 50 to 200 ms after the shell says so */
+       TASKBAR_WAIT_MS = 200, SETTLE_MS = 1000, SETTLE_STEP_MS = 50 };  /* the taskbar moves 50 to 200 ms after the shell says so */
 enum { GPU, VRAM, CPU, RAM, NET_ROW, DISK_ROW };  /* the strip has the first STRIP_ROWS, the panel all */
 #define GB_SHIFT 30
 
@@ -1126,7 +1126,7 @@ API HWND icon_window(HWND tb) {
 /* Finds how far app icons reach into the lower row. The taskbar paints them itself, so the strip is not in the
    picture (MSAA and UI Automation see no buttons on such taskbars). That costs Explorer about 2 ms, so it is asked
    when windows opened, closed or were activated, and every RECHECK_TICKS for what sends no message (pinning). */
-static int read_icons(HWND tb) {
+API int read_icons(HWND tb) {
     HWND list = icon_window(tb);
     RECT area;
     if (!list || !GetWindowRect(list, &area)) {
@@ -1134,6 +1134,14 @@ static int read_icons(HWND tb) {
         return check(F_TASKBAR, 0, "Task list window not found", GetLastError());
     }
     if (icons.ok && !icons.due && ++icons.age < RECHECK_TICKS && EqualRect(&area, &icons.area)) return 1;
+    /* PrintWindow waits for as long as the taskbar does not answer, and a frozen Explorer never does. Ask first, and
+       until it answers go by where the icons were. */
+    DWORD_PTR answer;
+    if (!SendMessageTimeoutW(list, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, TASKBAR_WAIT_MS, &answer)) {
+        icons.due = 1;
+        check(F_TASKBAR, 0, "The taskbar does not respond", GetLastError());
+        return icons.ok;
+    }
     if (icons.due) icons.due--;
     icons.age = 0;
     icons.area = area;
