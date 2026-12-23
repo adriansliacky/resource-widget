@@ -1,0 +1,7 @@
+# Made by build.ps1. The header and the exe contain glyphs of a Microsoft font: never commit them.
+src/resource-widget-data.h
+*.exe
+*.obj
+*.log
+*.log.1
+__pycache__/
