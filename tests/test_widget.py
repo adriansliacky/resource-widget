@@ -8,6 +8,7 @@ import struct
 import tempfile
 import time
 import unittest
+import winreg
 from ctypes import wintypes as W
 
 DLL = os.path.join(tempfile.gettempdir(), "resource-widget-build", "resource-widget-test.dll")
@@ -44,7 +45,7 @@ class Adapter(C.Structure):
 
 
 class Settings(C.Structure):
-    _fields_ = [(n, C.c_int) for n in ("panel", "strip", "monitor", "at_left", "at_bottom", "margin_x", "margin_y", "scale")]
+    _fields_ = [(n, C.c_int) for n in ("panel", "strip", "monitor", "at_left", "at_bottom", "margin_x", "margin_y", "scale", "start")]
 
 
 class WNDCLASSW(C.Structure):
@@ -229,16 +230,29 @@ class Placing(unittest.TestCase):
         return tuple(getattr(s, n) for n, _ in s._fields_) + (native.test_height(),)
 
     def test_settings(self):
-        default = (1, 1, 0, 0, 0, 50, 60, 0, 776)
+        default = (1, 1, 0, 0, 0, 50, 60, 0, -1, 776)
         self.assertEqual(self.read(None), default)
         self.assertEqual(self.read("[widget]\nmonitor=2\ncorner=Bottom-Left\nmargin_x=0\nmargin_y=5\nscale=150\nstrip=0\n"
-                                   "rows=cpu ram\n"), (1, 0, 2, 1, 1, 0, 5, 150, 244))
-        self.assertEqual(self.read("[widget]\nmonitor=main\npanel=0\ncorner=bottom-right"), (0, 1, -1, 0, 1, 50, 60, 0, 776))
+                                   "rows=cpu ram\n"), (1, 0, 2, 1, 1, 0, 5, 150, -1, 244))
+        self.assertEqual(self.read("[widget]\nmonitor=main\npanel=0\ncorner=bottom-right\nstart_with_windows=1"),
+                         (0, 1, -1, 0, 1, 50, 60, 0, 1, 776))
         self.assertEqual(self.read("[widget]\nmonitor=-3\ncorner=middle\nmargin_x=-5\nmargin_y=99999\nscale=9\nrows=fan"), default)
 
     def test_the_example_file_holds_the_defaults(self):
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "resource-widget.example.ini")) as f:
-            self.assertEqual(self.read(f.read()), self.read(None))
+            made, missing = self.read(f.read()), self.read(None)
+        self.assertEqual(made[:8] + made[9:], missing[:8] + missing[9:])
+        self.assertEqual((made[8], missing[8]), (0, -1))  # only a line in the file touches what starts with Windows
+
+    def test_start_with_windows(self):
+        name, native.start_entry.argtypes = "ResourceWidget.Test", [C.c_wchar_p, C.c_wchar_p, C.c_int]
+        self.addCleanup(native.start_entry, name, "", 0)
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run")
+        self.addCleanup(key.Close)
+        self.assertEqual(native.start_entry(name, r"C:\a folder\w.exe", -1), 0)
+        self.assertEqual(native.start_entry(name, r"C:\a folder\w.exe", 1), 1)
+        self.assertEqual(winreg.QueryValueEx(key, name), (r'"C:\a folder\w.exe"', winreg.REG_SZ))
+        self.assertEqual(native.start_entry(name, r"C:\a folder\w.exe", 0), 0)
 
     def place(self, size, dpi, **settings):
         s, at = Settings(panel=1, strip=1, margin_x=50, margin_y=60), W.POINT()

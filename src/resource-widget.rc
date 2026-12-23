@@ -1,0 +1,25 @@
+#include <winver.h>
+
+1 RCDATA "..\\resource-widget.example.ini"  // becomes resource-widget.ini on the first start
+1 24 "resource-widget.manifest"
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+{
+    BLOCK "StringFileInfo"
+    {
+        BLOCK "040904b0"
+        {
+            VALUE "FileDescription", "Resource widget"
+            VALUE "ProductName", "Resource widget"
+            VALUE "FileVersion", "1.0.0"
+            VALUE "ProductVersion", "1.0.0"
+            VALUE "OriginalFilename", "resource-widget.exe"
+            VALUE "LegalCopyright", "MIT License, github.com/adriansliacky/resource-widget"
+        }
+    }
+    BLOCK "VarFileInfo" { VALUE "Translation", 0x409, 1200 }
+}

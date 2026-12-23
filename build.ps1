@@ -14,7 +14,8 @@ $cmd = @"
 @call "$vs\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 @cd /d "$PSScriptRoot\src"
 $cl /LD /DTEST /Fo"$out\test.obj" /Fe"$out\resource-widget-test.dll" resource-widget.c /link /NOIMPLIB /NOEXP $libs || exit /b 1
-$cl /Gs999999 /Fo"$out\widget.obj" /Fe"$out\resource-widget.exe" resource-widget.c /link /NODEFAULTLIB /ENTRY:start /SUBSYSTEM:WINDOWS /OPT:REF,ICF $libs || exit /b 1
+rc /nologo /fo "$out\widget.res" resource-widget.rc || exit /b 1
+$cl /Gs999999 /Fo"$out\widget.obj" /Fe"$out\resource-widget.exe" resource-widget.c "$out\widget.res" /link /MANIFEST:NO /NODEFAULTLIB /ENTRY:start /SUBSYSTEM:WINDOWS /OPT:REF,ICF $libs || exit /b 1
 "@
 Set-Content -Encoding ascii "$out\build.cmd" $cmd
 cmd /c "$out\build.cmd"

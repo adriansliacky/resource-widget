@@ -1,6 +1,6 @@
 /* Resource readout, click-through: a panel on the wallpaper behind all windows, and one line in the empty lower half
    of a two-row taskbar. One thread, a refresh every 2 seconds, no C runtime. Settings: resource-widget.ini beside the
-   exe (see resource-widget.example.ini). Build and test: build.ps1. */
+   exe, made on the first start from resource-widget.example.ini. Build and test: build.ps1. */
 #include <winsock2.h>
 #include <windows.h>
 #include <ws2ipdef.h>
@@ -903,8 +903,9 @@ API int used_width(const UINT32 *px, int w, int h) {
 
 enum { AUTO = 0, MAIN = -1 };  /* or the number of a monitor, counted from the left */
 #define ALL_ROWS L"gpu vram cpu ram apps disk network"
-typedef struct { int panel, strip, monitor, at_left, at_bottom, margin_x, margin_y, scale; } Settings;
-static Settings set = {1, 1, AUTO, 0, 0, 50, 60, 0};
+typedef struct { int panel, strip, monitor, at_left, at_bottom, margin_x, margin_y, scale, start; } Settings;  /* start: with Windows, -1 = not said */
+static Settings set = {1, 1, AUTO, 0, 0, 50, 60, 0, -1};
+static WCHAR exe_path[MAX_PATH + 8], ini_path[MAX_PATH + 8];
 
 static int is_text(const WCHAR *a, const WCHAR *b) { return !lstrcmpiW(a, b); }
 
@@ -915,6 +916,7 @@ API void read_settings(Settings *to, const WCHAR *path) {
     int ok = 1, n;
     to->panel = GetPrivateProfileIntW(part, L"panel", 1, path) != 0;
     to->strip = GetPrivateProfileIntW(part, L"strip", 1, path) != 0;
+    to->start = min((int)GetPrivateProfileIntW(part, L"start_with_windows", -1, path), 1);
     n = GetPrivateProfileIntW(part, L"margin_x", 50, path);
     to->margin_x = n >= 0 && n <= 10000 ? n : (ok = 0, 50);
     n = GetPrivateProfileIntW(part, L"margin_y", 60, path);
@@ -931,6 +933,27 @@ API void read_settings(Settings *to, const WCHAR *path) {
     GetPrivateProfileStringW(part, L"rows", ALL_ROWS, text, 128, path);
     if (!plan_rows(text)) { ok = 0; if (!plan.count) plan_rows(ALL_ROWS); }
     if (!ok) log_line("A setting in resource-widget.ini was not understood", 0);
+}
+
+/* The entry that starts the widget at sign-in: wanted 1 writes it (again, in case the exe moved), 0 removes it, and
+   anything else only looks. Returns whether there is one now. */
+API int start_entry(const WCHAR *name, const WCHAR *exe, int wanted) {
+    static const WCHAR key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    WCHAR command[MAX_PATH + 16];
+    if (wanted == 0) RegDeleteKeyValueW(HKEY_CURRENT_USER, key, name);
+    if (wanted == 1) {
+        int n = wsprintfW(command, L"\"%s\"", exe);
+        long rc = RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_SZ, command, (n + 1) * sizeof(WCHAR));
+        if (rc) log_line("Could not set the start with Windows", rc);
+    }
+    return !RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_SZ, NULL, NULL, NULL);
+}
+
+/* The time of the last change, 0 without a file. */
+static UINT64 changed_at(const WCHAR *path) {
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info)) return 0;
+    return (UINT64)info.ftLastWriteTime.dwHighDateTime << 32 | info.ftLastWriteTime.dwLowDateTime;
 }
 
 /* The panel's scale and place on a monitor: the monitor's own scaling unless set, smaller if it would not fit. */
@@ -972,7 +995,7 @@ static struct { HWND hwnd; Surface image; POINT at; int scale, repaint; } panel 
 static struct { HWND hwnd, owner; Surface image; POINT at; int scale, stale; } strip;
 static struct { int due, age, ok, used; RECT area; } icons;
 static struct { POINT at; int scale, monitor_age, taskbar_age; HWND taskbar; } layout;
-static UINT shell_hook;
+static UINT shell_hook, quit_message;
 static ULONGLONG settle_until;  /* until then the strip follows the taskbar every SETTLE_STEP_MS */
 
 static int show(HWND hwnd, int visible) {
@@ -998,6 +1021,9 @@ static LRESULT CALLBACK panel_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         panel.repaint = strip.stale = 1;
         icons.due = 2;
         layout.monitor_age = layout.taskbar_age = 0;
+    } else if (msg == quit_message && quit_message) {
+        log_line("Stopped by the user", 0);
+        ExitProcess(0);
     } else if (msg == shell_hook && shell_hook) {
         switch (w & 0x7fff) {
         case HSHELL_WINDOWCREATED: case HSHELL_WINDOWDESTROYED: case HSHELL_WINDOWACTIVATED: case HSHELL_WINDOWREPLACED:
@@ -1196,8 +1222,22 @@ static void tick_panel(const Readings *r) {
     panel.scale = scale;
 }
 
+/* Reads the settings file at the start and whenever it was saved. */
+static void follow_settings(void) {
+    static UINT64 read_at = 1;
+    UINT64 now = changed_at(ini_path);
+    if (now == read_at) return;
+    read_at = now;
+    read_settings(&set, ini_path);
+    if (set.start >= 0) start_entry(L"ResourceWidget", exe_path, set.start);
+    if (!set.panel) layout.scale = 0;
+    layout.monitor_age = layout.taskbar_age = 0;
+    panel.repaint = strip.stale = 1;
+}
+
 static void tick(void) {
     static unsigned count;
+    follow_settings();
     if (++count % REPAINT_TICKS == 0) panel.repaint = strip.stale = 1;  /* in case Windows lost the picture */
     Readings r = {0};
     read_gpu(&r);
@@ -1231,24 +1271,67 @@ API void test_surface_cycle(int n) {
     }
 }
 #else
+/* "C:\folder\name.exe" -> "C:\folder\name.ini"; empty if the path is too long. */
+static void beside(WCHAR *to, const WCHAR *exe, const WCHAR *extension) {
+    int n = lstrlenW(exe);
+    to[0] = 0;
+    if (n > 4 && n < MAX_PATH - 1) { lstrcpyW(to, exe); lstrcpyW(to + n - 4, extension); }
+}
+
+/* The first start: makes the settings file and asks the one question worth asking. */
+static void first_start(void) {
+    HRSRC found = FindResourceW(NULL, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(10));  /* 10: RT_RCDATA */
+    HANDLE f = CreateFileW(ini_path, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    DWORD written;
+    if (f == INVALID_HANDLE_VALUE) { log_line("Could not make resource-widget.ini", GetLastError()); return; }
+    if (found) WriteFile(f, LockResource(LoadResource(NULL, found)), SizeofResource(NULL, found), &written, NULL);
+    CloseHandle(f);
+    if (start_entry(L"ResourceWidget", exe_path, -1)
+        || MessageBoxW(NULL, L"The widget will now appear on your desktop, behind your windows.\n\n"
+                       L"Start it with Windows from now on?\n\n"
+                       L"To change its settings or stop it, open resource-widget.exe again.",
+                       L"Resource widget", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_SYSTEMMODAL) == IDYES)
+        WritePrivateProfileStringW(L"widget", L"start_with_windows", L"1", ini_path);
+}
+
+/* The exe was opened while the widget runs. */
+static void second_start(void) {
+    HWND running = FindWindowW(L"ResourceWidget", NULL);
+    int answer = MessageBoxW(NULL, L"The widget is running.\n\n"
+                             L"Yes: open its settings. Changes show up as soon as you save the file.\n"
+                             L"No: stop the widget.", L"Resource widget", MB_YESNOCANCEL | MB_SETFOREGROUND | MB_SYSTEMMODAL);
+    if (answer == IDNO && running) PostMessageW(running, RegisterWindowMessageW(L"ResourceWidget.Quit"), 0, 0);
+    if (answer != IDYES) return;
+    /* The running one may be another copy, with its settings in another folder. */
+    DWORD process = 0, size = MAX_PATH;
+    GetWindowThreadProcessId(running, &process);
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process);
+    if (h && QueryFullProcessImageNameW(h, 0, exe_path, &size)) beside(ini_path, exe_path, L".ini");
+    static WCHAR command[2 * MAX_PATH + 32];
+    STARTUPINFOW how = {sizeof how};
+    PROCESS_INFORMATION started;
+    GetWindowsDirectoryW(command, MAX_PATH);
+    lstrcatW(command, L"\\notepad.exe \"");
+    lstrcatW(command, ini_path);
+    lstrcatW(command, L"\"");
+    CreateProcessW(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &how, &started);
+}
+
 void __stdcall start(void) {
-    static WCHAR ini_path[MAX_PATH + 8];
     CreateMutexW(NULL, FALSE, L"ResourceWidget.SingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) ExitProcess(0);
-    DWORD n = GetModuleFileNameW(NULL, log_path, MAX_PATH);
-    if (n > 4 && n < MAX_PATH) {
-        lstrcpyW(ini_path, log_path);
-        lstrcpyW(ini_path + n - 4, L".ini");
-        lstrcpyW(log_path + n - 4, L".log");
-    } else {
-        log_path[0] = 0;
-    }
+    int running = GetLastError() == ERROR_ALREADY_EXISTS;
+    DWORD n = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+    if (n >= MAX_PATH) exe_path[0] = 0;
+    beside(ini_path, exe_path, L".ini");
+    beside(log_path, exe_path, L".log");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (running) { second_start(); ExitProcess(0); }
+    if (ini_path[0] && !changed_at(ini_path)) first_start();
     ImmDisableIME((DWORD)-1);  /* no text input here, so no input-method windows */
     if (!register_classes()) { log_line("Stopped: no window class", GetLastError()); ExitProcess(1); }
     shell_hook = RegisterWindowMessageW(L"SHELLHOOK");
+    quit_message = RegisterWindowMessageW(L"ResourceWidget.Quit");
     log_line("Started", 0);
-    read_settings(&set, ini_path);
     Readings first = {0};  /* rates need two samples */
     read_cpu(&first);
     read_net(&first);
